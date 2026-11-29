@@ -323,10 +323,17 @@ test('restoring ordinary and source-deleted clone tabs persists one complete sna
     getState: async () => ({ openTabs: ['web-0', 'copy-1'], clonedSites: [orphan], expandedGroups: [], lastTab: 'copy-1' }),
     saveOpenTabs: async (ids, clones) => snapshots.push(JSON.parse(JSON.stringify({ ids, clones }))),
   };
-  const node = { appendChild() {}, classList: { remove() {} } };
+  const node = { appendChild() {}, classList: { remove() {} }, replaceChildren() {} };
+  const card = { replaceChildren() {}, appendChild() {}, append() {} };
+  node.querySelector = () => card;
   const context = {
     window: { desktopApp: app },
-    document: { getElementById: () => node, createElement: () => ({ dataset: {}, loadURL: async () => {}, addEventListener() {} }) },
+    document: {
+      getElementById: () => node,
+      createElement: () => ({ dataset: {}, loadURL: async () => {}, addEventListener() {}, append() {}, appendChild() {} }),
+      querySelector: () => card,
+      querySelectorAll: () => [],
+    },
     renderSidebar() {}, bindActions() {}, renderTabs() {},
   };
   vm.runInNewContext(source('state.js'), context);
@@ -649,7 +656,7 @@ function splitContext() {
   const container = makeEl('webviewContainer');
   const windowListeners = new Map();
   const windowStub = {
-    desktopApp: { log: () => {}, saveLastTab: () => {}, saveOpenTabs: () => Promise.resolve(true) },
+    desktopApp: { log: () => {}, saveLastTab: () => Promise.resolve(true), saveOpenTabs: () => Promise.resolve(true), saveSplitLayout: () => Promise.resolve(true) },
     addEventListener(name, fn) {
       if (!windowListeners.has(name)) windowListeners.set(name, []);
       windowListeners.get(name).push(fn);
@@ -695,7 +702,11 @@ function splitContext() {
       webviews[site.id] = __makeWebview(site.id);
     });
     function getOpenedSitesInOrder() { return tabOrder.map((id) => findSiteById(id)).filter((site) => site && webviews[site.id]); }
-    function createWebview(site) { __calls.push('createWebview:' + site.id); if (!webviews[site.id]) { webviews[site.id] = __makeWebview(site.id); tabOrder.push(site.id); } }
+    function createWebview(site) {
+      __calls.push('createWebview:' + site.id);
+      if (!webviews[site.id]) webviews[site.id] = __makeWebview(site.id);
+      // 与真实 webview.js 一致:createWebview 不动 tabOrder(tab 归属由分屏树/selectSite 决定)
+    }
     function renderTabs() { __calls.push('renderTabs'); }
     function expandGroup(group) { __calls.push('expandGroup:' + group.key); }
     function applyAppBackground() {}
@@ -708,7 +719,31 @@ function splitContext() {
       if (!options || options.select !== false) selectSite(clone);
       return clone;
     }
-    function selectSite(site) { __calls.push('selectSite:' + site.id); currentSiteId = site.id; }
+    function selectSite(site, persist) {
+      __calls.push('selectSite:' + site.id);
+      if (site.paneOnly && typeof splitLocateSite === 'function' && !splitLocateSite(site.id)) {
+        delete site.paneOnly; delete site.paneHadTab;
+      }
+      if (typeof splitTrees !== 'undefined') {
+        const splitActive = typeof splitIsActive === 'function' && splitIsActive();
+        const suspendedRoot = splitTrees.has(site.id) ? site.id
+          : ((!splitActive && typeof splitRootTabOfSite === 'function') ? splitRootTabOfSite(site.id) : '');
+        if (suspendedRoot && splitActivateRoot(suspendedRoot)) {
+          splitFocusSite(site); currentSiteId = site.id; return;
+        }
+      }
+      if (typeof splitIsActive === 'function' && splitIsActive()) {
+        let inTree = splitFocusSite(site);
+        if (!inTree && typeof splitRootTabOfSite === 'function') {
+          const rootId = splitRootTabOfSite(site.id);
+          if (rootId && splitActivateRoot(rootId)) inTree = splitFocusSite(site);
+        }
+        if (inTree) { currentSiteId = site.id; return; }
+        if (typeof splitLeaveToTab === 'function') splitLeaveToTab(site.id);
+        else splitExit(site.id);
+      }
+      currentSiteId = site.id;
+    }
   `, Object.assign(context, { __makeWebview: makeWebview }));
   vm.runInNewContext(source('split.js'), context);
   return { context, container, children, calls };
@@ -984,9 +1019,12 @@ test('split: layout snapshot persists structure and restores with missing sites 
   const { context, container } = splitContext();
   vm.runInNewContext("splitSiteRight(findSiteById('g1-0'))", context);
   const snapshot = JSON.parse(vm.runInNewContext('JSON.stringify(splitSnapshot())', context));
-  assert.equal(snapshot.layout.startsWith('row') || snapshot.tree.type === 'split', true);
-  assert.equal(typeof snapshot.focusIndex, 'number');
-  assert.equal(JSON.stringify(snapshot.tree).includes('g1-0'), true);
+  assert.equal(snapshot.version, 2, 'v2 快照带版本号');
+  assert.equal(snapshot.activeRootTabId, 'g1-0');
+  assert.equal(Array.isArray(snapshot.trees) && snapshot.trees.length === 1, true);
+  assert.equal(snapshot.trees[0].rootTabId, 'g1-0');
+  assert.equal(typeof snapshot.trees[0].focusIndex, 'number');
+  assert.equal(JSON.stringify(snapshot.trees[0].tree).includes('g1-0'), true);
 
   // 动态页面不入快照
   vm.runInNewContext(`
@@ -996,18 +1034,29 @@ test('split: layout snapshot persists structure and restores with missing sites 
     splitOpenInLeaf(splitLeaves(splitTree)[1].id, findSiteById('page-dyn-1'));
   `, context);
   const withDynamic = JSON.parse(vm.runInNewContext('JSON.stringify(splitSnapshot())', context));
-  assert.equal(JSON.stringify(withDynamic.tree).includes('page-dyn-1'), false);
+  assert.equal(JSON.stringify(withDynamic.trees).includes('page-dyn-1'), false);
 
   // 恢复:缺失站点 -> 空白
   const restore = {
-    layout: 'custom',
-    tree: {
-      type: 'split', direction: 'row', ratio: 0.35,
-      first: { type: 'leaf', siteId: 'g1-0' },
-      second: { type: 'leaf', siteId: 'ghost-site' },
-    },
-    focusIndex: 0,
+    version: 2,
+    activeRootTabId: 'g1-0',
+    trees: [{
+      rootTabId: 'g1-0',
+      layout: 'custom',
+      focusIndex: 0,
+      tree: {
+        type: 'split', direction: 'row', ratio: 0.35,
+        first: { type: 'leaf', siteId: 'g1-0' },
+        second: { type: 'leaf', siteId: 'ghost-site' },
+      },
+    }],
   };
+  vm.runInNewContext('splitExit(null)', context);
+  // v1 单树快照兼容:根 tab 取树里第一个叶子
+  const v1 = { layout: 'custom', focusIndex: 0, tree: restore.trees[0].tree };
+  vm.runInNewContext('splitExit(null)', context);
+  const okV1 = vm.runInNewContext('splitRestore(' + JSON.stringify(v1) + ')', context);
+  assert.equal(okV1, true, 'v1 快照应恢复成功');
   vm.runInNewContext('splitExit(null)', context);
   const ok = vm.runInNewContext('splitRestore(' + JSON.stringify(restore) + ')', context);
   assert.equal(ok, true);
@@ -1210,4 +1259,117 @@ test('recent: touch on open records newest first and is exposed via bridge', asy
   // Rust 侧命令走同一份存储(这里用真实 recent_store 模块验证排序:最近的排第一)
   const { execFileSync } = require('node:child_process');
   void execFileSync;
+});
+
+/* ===== 对齐 electron 版的分屏行为(一 tab 一棵树) ===== */
+
+test('split: switching tabs suspends the tree and switching back restores it', () => {
+  const { context } = splitContext();
+  vm.runInNewContext("splitApplyPreset('columns2')", context);
+  vm.runInNewContext("splitOpenInLeaf(splitLeaves(splitTree)[1].id, findSiteById('g1-1'))", context);
+  assert.equal(vm.runInNewContext('splitIsActive()', context), true);
+
+  // 切到树外的 C:当前树挂起,不销毁
+  vm.runInNewContext("selectSite(findSiteById('g1-2'))", context);
+  assert.equal(vm.runInNewContext('splitIsActive()', context), false);
+  assert.equal(vm.runInNewContext("splitTrees.has('g1-0')", context), true, '树归属根 tab g1-0');
+  assert.equal(vm.runInNewContext("!!webviews['g1-1']", context), true, '面板页视图保活');
+
+  // 切回根 tab:原样恢复
+  vm.runInNewContext("selectSite(findSiteById('g1-0'))", context);
+  assert.equal(vm.runInNewContext('splitIsActive()', context), true);
+  assert.equal(vm.runInNewContext("splitTrees.has('g1-0')", context), false, '挂起树回到工作副本');
+  assert.equal(vm.runInNewContext("splitLeaves(splitTree).map((l) => l.siteId).join(',')", context), 'g1-0,g1-1');
+});
+
+test('split: closing the root tab closes its whole tree, other trees untouched', () => {
+  const { context } = splitContext();
+  vm.runInNewContext("splitApplyPreset('columns2')", context);
+  vm.runInNewContext("splitOpenInLeaf(splitLeaves(splitTree)[1].id, findSiteById('g1-1'))", context);
+  vm.runInNewContext("selectSite(findSiteById('g1-2'))", context);   // 挂起 g1-0 的树
+
+  // 关闭挂起树的根 tab(stub 与 webview.js destroyWebview 链路一致:销毁视图 + 通知分屏)
+  vm.runInNewContext(`
+    function destroyWebview(site) {
+      delete webviews[site.id];
+      const index = tabOrder.indexOf(site.id);
+      if (index >= 0) tabOrder.splice(index, 1);
+      splitHandleSiteClosed(site.id);
+    }
+    destroyWebview(findSiteById('g1-0'));
+  `, context);
+  assert.equal(vm.runInNewContext("splitTrees.has('g1-0')", context), false, '整棵树被丢弃');
+  assert.equal(vm.runInNewContext("!!webviews['g1-1']", context), false, '树里的面板页一并销毁');
+});
+
+test('split: v2 snapshot keeps multiple trees and restore brings back the active one', () => {
+  const { context } = splitContext();
+  vm.runInNewContext("splitApplyPreset('columns2')", context);
+  vm.runInNewContext("splitOpenInLeaf(splitLeaves(splitTree)[1].id, findSiteById('g1-1'))", context);
+  vm.runInNewContext("selectSite(findSiteById('g1-2'))", context);
+  vm.runInNewContext("currentSiteId = 'g1-2'; splitApplyPreset('rows2')", context);
+
+  const snapshot = JSON.parse(vm.runInNewContext('JSON.stringify(splitSnapshot())', context));
+  assert.equal(snapshot.trees.length, 2, '两棵树都在快照里');
+  assert.equal(snapshot.activeRootTabId, 'g1-2');
+  assert.deepEqual(snapshot.trees.map((item) => item.rootTabId).sort(), ['g1-0', 'g1-2']);
+  assert.deepEqual(snapshot.trees.map((item) => item.layout).sort(), ['columns2', 'rows2']);
+
+  // 重启模拟:退出当前态再恢复
+  vm.runInNewContext('splitExit(null)', context);
+  const ok = vm.runInNewContext('splitRestore(' + JSON.stringify(snapshot) + ')', context);
+  assert.equal(ok, true);
+  assert.equal(vm.runInNewContext('splitRootTabId', context), 'g1-2', '恢复上次激活的树');
+  assert.equal(vm.runInNewContext("splitTrees.has('g1-0')", context), true, '另一棵树挂起保留');
+  assert.equal(vm.runInNewContext('splitIsActive()', context), true);
+});
+
+test('split: temporary pane pages never become tabs; old tabs are returned', () => {
+  const { context } = splitContext();
+  // splitContext 初始三个站点都在 tabOrder:先把 C 从 tab 栏关掉,模拟“从未打开的临时页”
+  vm.runInNewContext(`
+    delete webviews['g1-2'];
+    const idx = tabOrder.indexOf('g1-2');
+    if (idx >= 0) tabOrder.splice(idx, 1);
+  `, context);
+  // destroyWebview stub(与 webview.js 真实链路一致:销毁视图 + 通知分屏)
+  vm.runInNewContext(`
+    function destroyWebview(site) {
+      delete webviews[site.id];
+      const index = tabOrder.indexOf(site.id);
+      if (index >= 0) tabOrder.splice(index, 1);
+      splitHandleSiteClosed(site.id);
+    }
+  `, context);
+  vm.runInNewContext("splitApplyPreset('grid4')", context);
+  vm.runInNewContext("splitOpenInLeaf(splitLeaves(splitTree)[1].id, findSiteById('g1-1'))", context);
+  vm.runInNewContext("splitOpenInLeaf(splitLeaves(splitTree)[2].id, findSiteById('g1-2'))", context);
+  assert.equal(vm.runInNewContext("!!findSiteById('g1-1').paneHadTab", context), true, 'B 原有 tab');
+  assert.equal(vm.runInNewContext("!!findSiteById('g1-2').paneHadTab", context), false, 'C 是临时页');
+  assert.equal(vm.runInNewContext("tabOrder.includes('g1-2')", context), false, 'C 不占 tab');
+
+  // 再点同一预设 = 退出:B 回 tab 栏,C 直接关闭
+  vm.runInNewContext("splitTogglePreset('grid4')", context);
+  assert.equal(vm.runInNewContext('splitIsActive()', context), false);
+  assert.equal(vm.runInNewContext("tabOrder.includes('g1-1')", context), true, 'B 回到 tab');
+  assert.equal(vm.runInNewContext("!!webviews['g1-2']", context), false, 'C 被关闭');
+  assert.equal(vm.runInNewContext("tabOrder.includes('g1-2')", context), false, 'C 不产生新 tab');
+  assert.equal(vm.runInNewContext('currentSiteId', context), 'g1-0', '退出后显示根 tab');
+});
+
+test('split: row split subdivides the target pane (nested, not root column)', () => {
+  const { context } = splitContext();
+  vm.runInNewContext("splitSiteRight(findSiteById('g1-0'))", context);
+  vm.runInNewContext("splitOpenInLeaf(splitLeaves(splitTree)[1].id, findSiteById('g1-1'))", context);
+  // 对 B 向右分
+  vm.runInNewContext("splitSiteRight(findSiteById('g1-1'))", context);
+  const shape = vm.runInNewContext(`(function shape(n){ if(!n) return ''; return n.type==='leaf' ? (n.siteId||'blank') : n.direction+'('+shape(n.first)+', '+shape(n.second)+')'; })(splitTree)`, context);
+  assert.equal(shape, 'row(g1-0, row(g1-1, blank))', '左右分只切目标格');
+  const rects = JSON.parse(vm.runInNewContext('JSON.stringify(splitComputeRects(splitTree, splitContainerArea()))', context));
+  const leaves = JSON.parse(vm.runInNewContext('JSON.stringify(splitLeaves(splitTree))', context));
+  const a = rects[leaves[0].id], b = rects[leaves[1].id], c = rects[leaves[2].id];
+  assert.equal(a.width, 494, 'A 保持左半宽');
+  assert.equal(b.width, 245, 'B 缩到四分之一宽');
+  assert.equal(c.left, 751, 'C 接在 B 右侧');
+  assert.equal(b.top === c.top && b.height === c.height, true, 'B/C 同行同高');
 });

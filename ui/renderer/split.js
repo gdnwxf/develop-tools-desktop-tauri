@@ -1,8 +1,19 @@
-// split.js -- 右侧多面板:树形无限细分(split right / split down / clone pane)
+// split.js -- 右侧多面板:树形无限细分(工具栏预设 + 右键 split right / split down / clone pane)
 // 布局树:{type:'split', direction:'row'|'column', ratio, first, second} | {type:'leaf', id, siteId}
 // 每个叶子对应一个 webview(或空白格);几何由树递归算出,前端给元素设 left/top/width/height,
 // native-layout.js 会按每个视图的矩形同步原生 WebView2 子窗口,拖分隔条即可实时调整比例。
+// 左右分与上下分语义对称:都只把目标格二分(可无限嵌套),a|b 中对 b 向右分 => row(a, row(b, c))。
 // 关闭某个面板时其叶子被兄弟节点替换(自适应上收),树只剩一个叶子时回到单窗模式。
+//
+// 树按 tab 归属:一个 tab 一棵树(根 tab 是第一格里的站点),tabA -> split1 -> split2/split3。
+// 切到别的 tab 时当前树挂起到 splitTrees(视图保活、只隐藏,不销毁、不 reload),切回原样恢复;
+// 只有根 tab 被关闭/整棵树被丢弃时才真正销毁。树里除根 tab 外的页面是面板页(paneOnly),
+// 不再出现在 tab 栏,关闭面板或退出分屏时按 paneHadTab 归还 tab 或销毁。
+// 保留 splitTree/splitLayout/splitFocusLeafId 作为“当前激活树”的工作副本,其它树在 splitTrees 里。
+//
+// bytebase 防护:它的 SPA 对“面板 resize”有缺陷(放大时抛 Panel constraints not found 落错误页)。
+// ①隐藏视图不清内联几何(避免无谓尺寸突变);②容器/格子过小不写几何(SPLIT_MIN_VIEW);
+// ③重排后探测错误页,命中才自动 reload(带冷却与熔断),见 splitScheduleBytebaseCheck。
 
 const SPLIT_MIN_RATIO = 0.15;
 const SPLIT_MAX_RATIO = 0.85;
@@ -11,14 +22,26 @@ const SPLIT_PAD = 4;
 const SPLIT_BAR = 10;
 const SPLIT_TITLE_H = 18;      // 每格顶部标题条高度(在面板内部,原生子窗口会盖住浮层所以放内部)
 const SPLIT_MIN_PANE_H = 40;   // 页面区最小高度
+const SPLIT_MIN_VIEW = 40;     // 视图最小宽/高:小于此值不写几何(0 尺寸会让 bytebase 等 SPA 崩成错误页)
+// bytebase 错误页自愈常量(与 electron 版一致)
+const SPLIT_BYTEBASE_CHECK_DELAY = 700;
+const SPLIT_BYTEBASE_GROW_CHECK_DELAY = 220;
+const SPLIT_BYTEBASE_RELOAD_COOLDOWN = 30000;
+const SPLIT_BYTEBASE_GROW_RATIO = 1.02;
+const SPLIT_BYTEBASE_BREAKER_WINDOW = 120000;
+const SPLIT_BYTEBASE_BREAKER_LIMIT = 3;
 
-let splitTree = null;      // null = 单窗模式
-let splitLayout = 'single'; // single | preset 名称 | custom(仅用于快照描述与恢复)
-let splitFocusLeafId = ''; // 当前焦点叶子
-let splitRootTabId = '';   // 分屏根 tab:根 tab 关闭 => 整个分屏关闭
+let splitTree = null;      // 当前激活树;null = 当前 tab 没有分屏
+let splitLayout = 'single'; // single | columns2 | rows2 | grid4 | custom(右键细分后)
+let splitFocusLeafId = '';
+let splitRootTabId = '';   // 当前激活树的根 tab:rootTabId -> 整棵树
 let paneSequence = 0;
 const splitPanes = new Map(); // leafId -> { siteId, el } el: webview 元素或空白 div
 let splitDragging = null;
+/* 挂起的分屏树:rootTabId -> { tree, layout, focusLeafId, focusIndex }
+ * 切到别的 tab 时当前工作树被挂到这里(视图保活),切回时恢复为工作副本;
+ * 关闭根 tab / 主动丢弃时才从这张表里删除并销毁其面板页视图。 */
+const splitTrees = new Map();
 
 function splitIsActive() {
   return splitTree !== null;
@@ -76,6 +99,256 @@ function splitRemoveLeaf(node, leafId) {
   return node;
 }
 
+/* ===== 树按 tab 归属 ===== */
+
+/* 在所有树(当前工作树 + 挂起树)里定位站点,返回 { rootTabId, leafId, suspended } */
+function splitLocateSite(siteId) {
+  if (!siteId) return null;
+  if (splitTree) {
+    const leaf = splitLeaves(splitTree).find((item) => item.siteId === siteId);
+    if (leaf) return { rootTabId: splitRootTabId, leafId: leaf.id, suspended: false };
+  }
+  for (const [rootTabId, entry] of splitTrees) {
+    const leaf = splitLeaves(entry.tree).find((item) => item.siteId === siteId);
+    if (leaf) return { rootTabId, leafId: leaf.id, suspended: true };
+  }
+  return null;
+}
+
+/* 站点所属的根 tab(不在任何树里返回空串) */
+function splitRootTabOfSite(siteId) {
+  const found = splitLocateSite(siteId);
+  return found ? found.rootTabId : '';
+}
+
+/* 树里除根 tab 外的站点都是面板页:不再出现在 tab 栏(关闭面板/退出分屏时按 paneHadTab 归还) */
+function splitMarkPaneSites(rootTabId, tree) {
+  if (!tree) return;
+  splitLeaves(tree).forEach((leaf) => {
+    const site = leaf.siteId ? findSiteById(leaf.siteId) : null;
+    if (!site || leaf.siteId === rootTabId) return;
+    site.paneOnly = true;
+    if (site.paneHadTab === undefined) site.paneHadTab = !site.isClone && tabOrder.includes(site.id);
+  });
+  const rootSite = rootTabId ? findSiteById(rootTabId) : null;
+  if (rootSite) { delete rootSite.paneOnly; delete rootSite.paneHadTab; }
+}
+
+/* 清掉分屏 DOM 装饰(不动视图本身:页面保持加载,切回来不 reload)。
+ * 注意:不清理视图的内联几何 —— 隐藏视图保持原尺寸,避免尺寸突变触发 bytebase 崩溃。 */
+function splitDetachPanes() {
+  if (webviewContainer && webviewContainer.classList) webviewContainer.classList.remove('split');
+  [...webviewContainer.querySelectorAll('.split-empty, .split-bar, .pane-title')].forEach((el) => el.remove());
+  if (webviewContainer && webviewContainer.style && webviewContainer.style.removeProperty) {
+    webviewContainer.style.removeProperty('--pane-focus');
+  }
+  splitPanes.clear();
+  splitTitleElements.clear();
+  splitLastSignature = '';
+  splitLastLogged = '';
+  Object.entries(webviews).forEach(([id, wv]) => {
+    if (!wv || !wv.classList) return;
+    wv.classList.remove('pane', 'split-focused');
+  });
+}
+
+/* 把当前工作树挂起(切 tab 时用):树结构进 splitTrees,视图保活只隐藏 */
+function splitStashActive() {
+  if (splitTree && splitRootTabId) {
+    splitTrees.set(splitRootTabId, {
+      tree: splitTree,
+      layout: splitLayout,
+      focusLeafId: splitFocusLeafId,
+      focusIndex: Math.max(0, splitLeaves(splitTree).findIndex((leaf) => leaf.id === splitFocusLeafId)),
+    });
+  }
+  splitTree = null;
+  splitLayout = 'single';
+  splitFocusLeafId = '';
+  splitRootTabId = '';
+  splitDetachPanes();
+  splitPersist();
+}
+
+/* 激活/恢复时补建缺失的视图:站点已删除的格子留空(与持久化规则一致) */
+function splitEnsureLeafViews(node) {
+  if (!node) return node;
+  if (node.type === 'leaf') {
+    if (!node.siteId) return node;
+    const site = findSiteById(node.siteId);
+    if (!site) { node.siteId = null; return node; }
+    if (!webviews[site.id] && typeof createWebview === 'function') createWebview(site);
+    if (!webviews[site.id]) { node.siteId = null; return node; }
+    if (node.siteId !== splitRootTabId) site.paneOnly = true;
+    return node;
+  }
+  node.first = splitEnsureLeafViews(node.first);
+  node.second = splitEnsureLeafViews(node.second);
+  return node;
+}
+
+/* 激活某个 root tab 的树:挂起树 -> 工作副本,并让面板页从 tab 栏消失 */
+function splitActivateRoot(rootTabId) {
+  if (!rootTabId) return false;
+  if (splitTree && splitRootTabId === rootTabId) return true;
+  const entry = splitTrees.get(rootTabId);
+  if (!entry || !entry.tree) return false;
+  if (splitTree) splitStashActive();
+  splitTrees.delete(rootTabId);
+  splitRootTabId = rootTabId;
+  splitTree = splitEnsureLeafViews(entry.tree);
+  const leaves = splitLeaves(splitTree);
+  if (!splitTree || splitTree.type !== 'split' || leaves.length < 2) {
+    const only = leaves.length ? leaves[0] : null;
+    splitTree = null;
+    splitLayout = 'single';
+    splitFocusLeafId = '';
+    splitRootTabId = '';
+    splitDetachPanes();
+    if (only && only.siteId) selectSite(findSiteById(only.siteId));
+    return false;
+  }
+  splitLayout = entry.layout || 'custom';
+  const wanted = (entry.focusLeafId && splitFindLeaf(splitTree, entry.focusLeafId))
+    || (Number.isInteger(entry.focusIndex) ? leaves[entry.focusIndex] : null)
+    || leaves.find((leaf) => leaf.siteId === rootTabId)
+    || leaves[0];
+  splitFocusLeafId = wanted ? wanted.id : leaves[0].id;
+  splitMarkPaneSites(rootTabId, splitTree);
+  const focused = splitFindLeaf(splitTree, splitFocusLeafId);
+  if (focused && focused.siteId) currentSiteId = focused.siteId;
+  webviewContainer.classList.add('split');
+  if (typeof content !== 'undefined' && content && content.classList) content.classList.add('loaded');
+  splitSyncPanes(true);
+  if (typeof renderTabs === 'function') renderTabs();
+  if (currentSiteId) saveLastTab();
+  log('[split] 恢复 tab 的分屏树:', rootTabId, leaves.map((leaf) => leaf.siteId || 'blank').join(','));
+  return true;
+}
+
+/* 丢弃某棵挂起树(根 tab 关闭):连带销毁不再被其它树引用的面板页视图 */
+function splitDropSuspendedTree(rootTabId) {
+  const entry = splitTrees.get(rootTabId);
+  if (!entry) return false;
+  splitTrees.delete(rootTabId);
+  splitLeaves(entry.tree).forEach((leaf) => {
+    if (!leaf.siteId || leaf.siteId === rootTabId) return;
+    if (splitLocateSite(leaf.siteId)) return;      // 别的树还在用这个页面
+    const site = findSiteById(leaf.siteId);
+    if (!site || !site.paneOnly) return;
+    if (typeof destroyWebview === 'function') destroyWebview(site);
+  });
+  splitPersist();
+  log('[split] 丢弃挂起的分屏树:', rootTabId);
+  return true;
+}
+
+/* 切到别的 tab:当前分屏挂起(不销毁、不 reload),目标站点按单窗显示 */
+function splitLeaveToTab(siteId) {
+  if (!splitTree) return false;
+  const rootId = splitRootTabId;
+  splitStashActive();
+  log('[split] 分屏挂起(tab 切换,树保留):', rootId || '(无)', '->', siteId || '(无)');
+  return true;
+}
+
+/* 当前 tab 已有挂起的树时先恢复成工作副本 */
+function splitResumeTreeOfCurrentTab() {
+  if (splitTree || !currentSiteId) return false;
+  if (!splitTrees.has(currentSiteId)) return false;
+  return splitActivateRoot(currentSiteId);
+}
+
+/* 同一个根 tab 不允许同时存在挂起树和工作副本 */
+function splitTakeOverSuspendedOfRoot() {
+  if (!splitRootTabId || !splitTrees.has(splitRootTabId)) return false;
+  return splitActivateRoot(splitRootTabId);
+}
+
+/* ===== bytebase 错误页自愈(与 electron 版一致) ===== */
+const splitBytebaseGuard = { timer: null, growPending: false, lastReloadAt: {}, lastArea: {}, reloadHistory: {}, broken: {} };
+
+function splitBytebasePaneIds() {
+  if (!splitTree) return [];
+  return splitLeaves(splitTree)
+    .map((leaf) => (leaf.siteId ? findSiteById(leaf.siteId) : null))
+    .filter((site) => site && site.type === 'bytebase' && webviews[site.id])
+    .map((site) => site.id);
+}
+
+function splitTrackBytebaseArea(siteId, rect) {
+  if (!rect) return false;
+  const area = Math.max(0, rect.width) * Math.max(0, rect.height);
+  const prev = splitBytebaseGuard.lastArea[siteId];
+  splitBytebaseGuard.lastArea[siteId] = area;
+  return typeof prev === 'number' && prev > 0 && area > prev * SPLIT_BYTEBASE_GROW_RATIO;
+}
+
+function splitMarkBytebaseGrowth() {
+  if (!splitTree) return;
+  const rects = splitComputeRects(splitTree, splitContainerArea());
+  let grew = false;
+  splitLeaves(splitTree).forEach((leaf) => {
+    if (!leaf.siteId) return;
+    const site = findSiteById(leaf.siteId);
+    if (!site || site.type !== 'bytebase') return;
+    const pane = splitPaneParts(rects[leaf.id]).pane;
+    if (splitTrackBytebaseArea(site.id, pane)) grew = true;
+  });
+  if (grew) splitBytebaseGuard.growPending = true;
+}
+
+function splitCheckBytebasePane(siteId) {
+  const site = findSiteById(siteId);
+  const wv = webviews[siteId];
+  if (!site || !wv) return Promise.resolve(false);
+  // tauri 视图是自定义元素/原生子窗口:探测脚本走 eval_view(与自动登录同一通道)
+  const evalScript = (wv && typeof wv.evalView === 'function') ? wv.evalView : null;
+  if (splitBytebaseGuard.broken[siteId]) return Promise.resolve(false);
+  const last = splitBytebaseGuard.lastReloadAt[siteId];
+  if (last && Date.now() - last < SPLIT_BYTEBASE_RELOAD_COOLDOWN) return Promise.resolve(false);
+  const script = "(function(){const t=(document.body&&document.body.innerText)||'';"
+    + "return {crashed:/\u53d1\u751f\u610f\u5916\u9519\u8bef|Something went wrong/i.test(t.slice(0,4000))};})()";
+  const run = evalScript ? Promise.resolve(evalScript(script)) : Promise.resolve(false);
+  return run
+    .then((res) => {
+      if (!res || !res.crashed) return false;
+      const now = Date.now();
+      splitBytebaseGuard.lastReloadAt[siteId] = now;
+      const history = (splitBytebaseGuard.reloadHistory[siteId] || []).filter((t) => now - t < SPLIT_BYTEBASE_BREAKER_WINDOW);
+      history.push(now);
+      splitBytebaseGuard.reloadHistory[siteId] = history;
+      if (history.length >= SPLIT_BYTEBASE_BREAKER_LIMIT) {
+        splitBytebaseGuard.broken[siteId] = true;
+        log('[split] bytebase 面板反复崩溃,停止自动刷新(请手动刷新或缩小面板):', site.name, history.length, '次');
+        return false;
+      }
+      try {
+        wv.reload();
+        log('[split] bytebase 面板检测到错误页,已自动重新加载:', site.name);
+      } catch (error) {
+        log('[split] bytebase 面板重新加载失败:', site.name, error && error.message);
+      }
+      return true;
+    })
+    .catch(() => false);
+}
+
+function splitScheduleBytebaseCheck() {
+  if (typeof setTimeout !== 'function') return;
+  if (splitBytebaseGuard.timer) clearTimeout(splitBytebaseGuard.timer);
+  splitBytebaseGuard.timer = null;
+  const ids = splitBytebasePaneIds();
+  if (!ids.length) { splitBytebaseGuard.growPending = false; return; }
+  const delay = splitBytebaseGuard.growPending ? SPLIT_BYTEBASE_GROW_CHECK_DELAY : SPLIT_BYTEBASE_CHECK_DELAY;
+  splitBytebaseGuard.growPending = false;
+  splitBytebaseGuard.timer = setTimeout(() => {
+    splitBytebaseGuard.timer = null;
+    ids.forEach((id) => { splitCheckBytebasePane(id); });
+  }, delay);
+}
+
+
 
 
 /* ===== 分屏布局持久化(与 Electron 版一致) ===== */
@@ -95,10 +368,18 @@ function splitSerializeTree(node) {
 }
 
 function splitSnapshot() {
-  if (!splitTree) return { layout: 'single', tree: null, focusIndex: -1 };
-  const leaves = splitLeaves(splitTree);
-  const focusIndex = leaves.findIndex((leaf) => leaf.id === splitFocusLeafId);
-  return { layout: splitLayout, tree: splitSerializeTree(splitTree), focusIndex: focusIndex < 0 ? 0 : focusIndex };
+  const trees = [];
+  const pushTree = (rootTabId, tree, layout, focusLeafId) => {
+    if (!rootTabId || !tree) return;
+    const serialized = splitSerializeTree(tree);
+    if (!serialized || serialized.type !== 'split') return;
+    const leaves = splitLeaves(tree);
+    const focusIndex = leaves.findIndex((leaf) => leaf.id === focusLeafId);
+    trees.push({ rootTabId, layout: layout || 'custom', focusIndex: focusIndex < 0 ? 0 : focusIndex, tree: serialized });
+  };
+  splitTrees.forEach((entry, rootTabId) => pushTree(rootTabId, entry.tree, entry.layout, entry.focusLeafId));
+  pushTree(splitRootTabId, splitTree, splitLayout, splitFocusLeafId);
+  return { version: 2, activeRootTabId: splitTree ? splitRootTabId : '', trees };
 }
 
 let splitLastSaved = '';
@@ -128,74 +409,73 @@ function splitDeserializeTree(node) {
   return { type: 'split', direction: node.direction === 'column' ? 'column' : 'row', ratio, first, second };
 }
 
+/* 快照里的第一个非空叶子(用于 v1 快照推断根 tab) */
+function splitFirstLeafSiteId(node) {
+  if (!node || typeof node !== 'object') return '';
+  if (node.type === 'leaf') return typeof node.siteId === 'string' ? node.siteId : '';
+  return splitFirstLeafSiteId(node.first) || splitFirstLeafSiteId(node.second) || '';
+}
+
+/* 启动时恢复分屏树;幂等,兼容 v1 单树快照(v1 根 tab 取树里第一个叶子)。 */
 function splitRestore(snapshot) {
-  if (!snapshot || !snapshot.tree) return false;
-  const tree = splitDeserializeTree(snapshot.tree);
-  if (!tree || tree.type !== 'split') return false;
-  splitTree = tree;
-  splitLayout = typeof snapshot.layout === 'string' ? snapshot.layout : 'custom';
-  const leaves = splitLeaves(splitTree);
-  const index = Number.isInteger(snapshot.focusIndex) ? snapshot.focusIndex : 0;
-  splitFocusLeafId = (leaves[index] || leaves[0]).id;
-  const focused = splitFindLeaf(splitTree, splitFocusLeafId);
-  if (focused && focused.siteId) currentSiteId = focused.siteId;
-  webviewContainer.classList.add('split');
-  splitSyncPanes(true);
+  if (!snapshot || typeof snapshot !== 'object') return false;
+  splitTree = null;
+  splitLayout = 'single';
+  splitFocusLeafId = '';
+  splitRootTabId = '';
+  const entries = [];
+  if (Array.isArray(snapshot.trees)) {
+    snapshot.trees.forEach((item) => {
+      if (item && item.rootTabId && item.tree) entries.push(item);
+    });
+  } else if (snapshot.tree) {
+    const firstLeafSiteId = splitFirstLeafSiteId(snapshot.tree);
+    const usable = (id) => id && webviews[id];
+    entries.push({
+      rootTabId: snapshot.rootTabId
+        || [firstLeafSiteId, state.lastTab, currentSiteId].find((id) => usable(id))
+        || '',
+      tree: snapshot.tree,
+      layout: snapshot.layout,
+      focusIndex: snapshot.focusIndex,
+    });
+  }
+  if (!entries.length) return false;
+  splitTrees.clear();
+  entries.forEach((item) => {
+    if (!item.rootTabId || !webviews[item.rootTabId]) return;
+    const tree = splitDeserializeTree(item.tree);
+    if (!tree || tree.type !== 'split') return;
+    splitTrees.set(item.rootTabId, {
+      tree,
+      layout: typeof item.layout === 'string' ? item.layout : 'custom',
+      focusLeafId: '',
+      focusIndex: Number.isInteger(item.focusIndex) ? item.focusIndex : 0,
+    });
+  });
+  if (!splitTrees.size) return false;
+  let activeRoot = (snapshot.activeRootTabId && splitTrees.has(snapshot.activeRootTabId)) ? snapshot.activeRootTabId : '';
+  if (!activeRoot) {
+    activeRoot = [state.lastTab, currentSiteId, [...splitTrees.keys()][0]].find((id) => id && splitTrees.has(id)) || '';
+  }
+  const activated = activeRoot ? splitActivateRoot(activeRoot) : false;
+  splitTrees.forEach((entry, rootTabId) => splitMarkPaneSites(rootTabId, entry.tree));
+  if (splitTree) splitMarkPaneSites(splitRootTabId, splitTree);
+  if (typeof renderTabs === 'function') renderTabs();
   splitLastSaved = JSON.stringify(splitSnapshot());
-  log('[split] 已恢复分屏布局:', splitLayout, leaves.map((leaf) => leaf.siteId || 'blank').join(','));
-  return true;
+  log('[split] 已恢复分屏树:', [...splitTrees.keys()].map((id) => id + '(挂起)').join(',') || '(无挂起)',
+    '| 激活:', activeRoot || '(无)');
+  return activated || splitTrees.size > 0;
 }
 
-/* ===== 列序列工具(保证"一条整竖线"规则) ===== */
-function collectColumns(node) {
-  if (!node) return { cols: [], ratios: [] };
-  if (node.type === 'split' && node.direction === 'row') {
-    const left = collectColumns(node.first);
-    const right = collectColumns(node.second);
-    return { cols: [...left.cols, ...right.cols], ratios: [...left.ratios, node.ratio, ...right.ratios] };
-  }
-  return { cols: [node], ratios: [] };
-}
-
-function rebuildColumns(cols, ratios) {
-  if (!cols.length) return null;
-  let tree = cols[cols.length - 1];
-  for (let index = cols.length - 2; index >= 0; index -= 1) {
-    tree = { type: 'split', direction: 'row', ratio: typeof ratios[index] === 'number' ? ratios[index] : 0.5, first: cols[index], second: tree };
-  }
-  return tree;
-}
-
-function columnIndexOfLeaf(leafId) {
-  const { cols } = collectColumns(splitTree);
-  return cols.findIndex((col) => !!splitFindLeaf(col, leafId));
-}
-
-/* 在指定列右侧插入新列(空白),边界比例对半分以保持既有列宽 */
-function insertColumnAfter(colIndex, siteId) {
-  const { cols, ratios } = collectColumns(splitTree);
-  const newLeaf = splitCreateLeaf(siteId || null);
-  const nextCols = [...cols.slice(0, colIndex + 1), newLeaf, ...cols.slice(colIndex + 1)];
-  const boundary = ratios[colIndex];
-  const nextRatios = typeof boundary === 'number'
-    ? [...ratios.slice(0, colIndex), boundary / 2, boundary / 2, ...ratios.slice(colIndex + 1)]
-    : [...ratios, 0.5];
-  splitTree = rebuildColumns(nextCols, nextRatios);
-  return newLeaf;
-}
-
-/* 对指定面板左右分屏:在该面板所在列右侧插入新列 */
+/* 在指定格右侧横向二分该格(新格空白);与上下分完全对称,可嵌套 */
 function splitColumnRightOf(leafId, siteId) {
-  if (!splitTree) return splitLeaf(leafId, 'row', siteId || null);
-  const colIndex = columnIndexOfLeaf(leafId);
-  const total = collectColumns(splitTree).cols.length;
-  const newLeaf = insertColumnAfter(colIndex < 0 ? total - 1 : colIndex, siteId || null);
-  const focusLeaf = splitLeaves(splitTree).find((item) => item.siteId === currentSiteId);
-  splitFocusLeafId = focusLeaf ? focusLeaf.id : (newLeaf ? newLeaf.id : splitLeaves(splitTree)[0].id);
-  webviewContainer.classList.add('split');
-  splitSyncPanes();
-  log('[split] 在列右侧插入新列:', colIndex, '共', collectColumns(splitTree).cols.length, '列');
-  return true;
+  splitResumeTreeOfCurrentTab();
+  if (!splitTree && currentSiteId) {
+    splitRootTabId = splitRootTabId || splitRootTabOfSite(currentSiteId) || currentSiteId;
+    splitTakeOverSuspendedOfRoot();
+  }
+  return splitLeaf(leafId, 'row', siteId || null);
 }
 
 /* ===== 几何计算 ===== */
@@ -504,6 +784,8 @@ let splitLastLogged = '';
 function splitSyncPanes(force) {
   const leaves = splitLeaves(splitTree);
   const area = splitContainerArea();
+  // 容器还没布局出来(窗口隐藏等)时直接跳过,否则会把所有面板算成 0 尺寸
+  if (area.width < SPLIT_MIN_VIEW || area.height < SPLIT_MIN_VIEW) return;
   const signature = [splitFocusLeafId, area.width, area.height,
     leaves.map((leaf) => leaf.id + ':' + (leaf.siteId || '')).join('|')].join('#');
   if (!force && signature === splitLastSignature) return;
@@ -528,7 +810,8 @@ function splitSyncPanes(force) {
       if (entry.el && entry.el.classList.contains('split-empty')) { entry.el.remove(); entry.el = null; }
       if (wv) {
         wv.classList.add('active');
-        splitSetRect(wv, parts.pane);
+        // 格子过小(布局未完成/极窄窗口)不写几何:0 尺寸会让 bytebase 等 SPA 崩成错误页
+        if (parts.pane.width >= SPLIT_MIN_VIEW && parts.pane.height >= SPLIT_MIN_VIEW) splitSetRect(wv, parts.pane);
         entry.el = wv;
       }
       entry.siteId = leaf.siteId;
@@ -553,6 +836,9 @@ function splitSyncPanes(force) {
   splitApplyFocusColor(focusedLeaf && focusedLeaf.siteId ? findSiteById(focusedLeaf.siteId) : null);
   if (window.nativeViewLayout) window.nativeViewLayout.schedule();
   syncTabActive();
+  // 几何已稳定:记录 bytebase 面板面积并探测错误页(命中才 reload)
+  splitMarkBytebaseGrowth();
+  splitScheduleBytebaseCheck();
 }
 
 /* 每个 split 节点生成一条可拖拽的分隔条 */
@@ -618,6 +904,8 @@ let splitDragFrame = null;
 
 /* 拖动中轻量重排:只更新几何,不重建列表/不写提示/不写日志 */
 function splitPaintGeometryOnly() {
+  const paintArea = splitContainerArea();
+  if (paintArea.width < SPLIT_MIN_VIEW || paintArea.height < SPLIT_MIN_VIEW) return;
   if (!splitTree) return;
   const rects = splitComputeRects(splitTree, splitContainerArea());
   splitLeaves(splitTree).forEach((leaf) => {
@@ -737,18 +1025,10 @@ function syncTabActive() {
 /* ===== 对外操作 ===== */
 /* 向右(方向 row)或向下(column)细分当前叶子 */
 function splitLeaf(leafId, direction, siteId, firstSiteId) {
-  if (!splitRootTabId) splitRootTabId = currentSiteId || '';
-  // 左右分屏必须落在根层:竖线贯穿整个高度,拖动时左右两列作为整体移动
-  if (direction === 'row' && splitTree) {
-    const newColumn = splitCreateLeaf(siteId || null);
-    splitTree = { type: 'split', direction: 'row', ratio: 0.5, first: splitTree, second: newColumn };
-    const focusLeaf = splitLeaves(splitTree).find((item) => item.siteId === currentSiteId);
-    splitFocusLeafId = focusLeaf ? focusLeaf.id : splitLeaves(splitTree)[0].id;
-    webviewContainer.classList.add('split');
-    splitSyncPanes();
-    log('[split] 新增列(整条竖线):', splitLeaves(splitTree).length, '格');
-    return true;
-  }
+  splitResumeTreeOfCurrentTab();
+  if (!splitRootTabId) splitRootTabId = splitRootTabOfSite(currentSiteId) || currentSiteId || '';
+  splitTakeOverSuspendedOfRoot();
+  // 左右分与上下分同一语义:只把目标格二分,新格占该方向的另一半(可无限嵌套)
   if (!splitTree) {
     const first = splitCreateLeaf(firstSiteId || currentSiteId);
     splitTree = null;
@@ -832,15 +1112,22 @@ function splitLeafOfSite(site) {
 function splitOpenInLeaf(leafId, site) {
   const leaf = splitFindLeaf(splitTree, leafId);
   if (!leaf || !site) return;
-  // 同一页面允许在多个格子重复打开:已被别的格子占用时克隆一个面板副本(共享登录态)
+  // 同一页面允许在多个格子重复打开:已被占用(本树其它格/别的树)时克隆面板副本(共享登录态)
   const occupied = splitLeaves(splitTree).filter((item) => item.id !== leaf.id).map((item) => item.siteId);
+  const otherRootId = typeof splitRootTabOfSite === 'function' ? splitRootTabOfSite(site.id) : '';
   let target = site;
-  if (occupied.includes(site.id) && typeof cloneSite === 'function') {
+  if ((occupied.includes(site.id) || !!otherRootId) && typeof cloneSite === 'function') {
     const copy = cloneSite(site, { select: false });
-    if (copy && copy.id) { copy.name = site.name; copy.paneOnly = true; target = copy; }
+    if (copy && copy.id) { copy.name = site.name; target = copy; }
   }
-  // 分屏里新开的页面只作为面板内容,不在 tab 栏出现;原本是 tab 的站点保持为 tab
-  if (typeof tabOrder !== 'undefined' && !tabOrder.includes(target.id)) target.paneOnly = true;
+  // 面板内容不占 tab:除根 tab 外一律 paneOnly;paneHadTab 记录进面板前是否本来就是 tab
+  if (target.id !== splitRootTabId) {
+    target.paneOnly = true;
+    if (target.paneHadTab === undefined) target.paneHadTab = !target.isClone && typeof tabOrder !== 'undefined' && tabOrder.includes(target.id);
+  } else {
+    delete target.paneOnly;
+    delete target.paneHadTab;
+  }
   site = target;
   leaf.siteId = site.id;
   splitFocusLeafId = leafId;
@@ -854,6 +1141,45 @@ function splitOpenInLeaf(leafId, site) {
   if (g && !expandedGroups.has(g.key)) expandGroup(g);
   applyAppBackground(site);
   log('[split] 面板打开页面:', site.name);
+}
+
+/* 释放当前树里的面板页:原本是 tab 的归还 tab 栏;只在分屏里临时打开的页面收集为临时页,
+ * 由调用方在树换掉之后销毁(避免在树里递归摘叶)。仍被别的树引用的页面一律不动。 */
+function splitReleasePaneSites(keepIds) {
+  const result = { returned: 0, temporaryIds: [] };
+  if (!splitTree) return result;
+  const kept = keepIds instanceof Set ? keepIds : new Set(keepIds || []);
+  splitLeaves(splitTree).forEach((leaf) => {
+    const id = leaf.siteId;
+    if (!id || id === splitRootTabId || kept.has(id)) return;
+    const site = findSiteById(id);
+    if (!site || !site.paneOnly) return;
+    const locate = typeof splitLocateSite === 'function' ? splitLocateSite(id) : null;
+    if (locate && locate.rootTabId !== splitRootTabId) return;   // 别的树还在用
+    if (site.paneHadTab) {
+      delete site.paneOnly;
+      delete site.paneHadTab;
+      if (!tabOrder.includes(id)) tabOrder.push(id);
+      result.returned += 1;
+      return;
+    }
+    result.temporaryIds.push(id);
+  });
+  if (result.returned && typeof renderTabs === 'function') renderTabs();
+  return result;
+}
+
+/* 销毁释放出来的临时面板页(调用方已把树换掉/退出后再调用) */
+function splitCloseTemporaryPanes(ids, keepId) {
+  (Array.isArray(ids) ? ids : []).forEach((id) => {
+    if (!id || id === keepId) return;
+    if (splitLocateSite(id)) return;
+    const site = findSiteById(id);
+    if (!site) return;
+    delete site.paneOnly;
+    delete site.paneHadTab;
+    if (typeof destroyWebview === 'function') destroyWebview(site);
+  });
 }
 
 /* 点击某个面板(webview 获得焦点)时切换焦点叶子与当前站点 */
@@ -871,10 +1197,29 @@ function splitClosePane(leafId) {
   if (!splitTree) return false;
   const leaf = splitFindLeaf(splitTree, leafId) || splitFindLeaf(splitTree, splitFocusLeafId);
   if (!leaf) return false;
+  const closedSiteId = leaf.siteId;
   const entry = splitPanes.get(leaf.id);
   if (entry && entry.el && entry.el.classList && entry.el.classList.contains('split-empty')) entry.el.remove();
   splitPanes.delete(leaf.id);
   splitTree = splitRemoveLeaf(splitTree, leaf.id);
+  // 关掉这一格后页面归宿:原本是 tab 的回到 tab 栏,只在分屏里临时打开的页面直接关闭
+  if (closedSiteId) {
+    const closedSite = findSiteById(closedSiteId);
+    if (closedSite && closedSite.paneOnly && !splitLocateSite(closedSiteId)) {
+      if (closedSite.paneHadTab) {
+        delete closedSite.paneOnly;
+        delete closedSite.paneHadTab;
+        if (!tabOrder.includes(closedSiteId)) tabOrder.push(closedSiteId);
+        if (typeof renderTabs === 'function') renderTabs();
+        log('[split] 关闭面板,页面回到 tab:', closedSite.name);
+      } else {
+        delete closedSite.paneOnly;
+        delete closedSite.paneHadTab;
+        if (typeof destroyWebview === 'function') destroyWebview(closedSite);
+        log('[split] 关闭面板,临时页面一并关闭:', closedSite.name);
+      }
+    }
+  }
   const remaining = splitLeaves(splitTree);
   if (!splitTree || remaining.length <= 1) {
     splitExit(remaining[0] ? remaining[0].siteId : null);
@@ -888,15 +1233,41 @@ function splitClosePane(leafId) {
 
 /* 关闭了某个站点:移除对应叶子并自适应上收;只剩一格时回单窗 */
 function splitHandleSiteClosed(siteId) {
+  if (!siteId) return;
+  // 1) 挂起树:根 tab 关闭丢弃整棵树;其它叶子关闭只摘掉那一格
+  [...splitTrees.keys()].forEach((rootTabId) => {
+    if (rootTabId === siteId) { splitDropSuspendedTree(rootTabId); return; }
+    const entry = splitTrees.get(rootTabId);
+    if (!entry || !entry.tree) return;
+    const target = splitLeaves(entry.tree).find((leaf) => leaf.siteId === siteId);
+    if (!target) return;
+    entry.tree = splitRemoveLeaf(entry.tree, target.id);
+    const rest = splitLeaves(entry.tree);
+    if (!entry.tree || rest.length <= 1) { splitDropSuspendedTree(rootTabId); return; }
+    if (!splitFindLeaf(entry.tree, entry.focusLeafId)) entry.focusLeafId = rest[0].id;
+    log('[split] 挂起树里关闭面板:', siteId, '剩余', rest.length, '格');
+  });
+  splitPersist();
   if (!splitTree) return;
-  // 根 tab 关闭 => 整个分屏关闭
+  // 2) 当前工作树:分屏所在的 tab 关闭 => 整棵树关闭(面板页按 paneHadTab 分流)
   if (splitRootTabId && siteId === splitRootTabId) {
-    log('[split] 根 tab 已关闭,整个分屏关闭:', siteId);
-    const others = splitLeaves(splitTree).map((leaf) => leaf.siteId).filter((id) => id && id !== siteId);
+    log('[split] 分屏所在的 tab 已关闭,整棵分屏关闭:', siteId);
+    const others = splitLeaves(splitTree)
+      .map((leaf) => leaf.siteId)
+      .filter((id) => id && id !== siteId);
     splitExit(null);
     others.forEach((id) => {
+      if (splitLocateSite(id)) return;          // 还被别的分屏树引用
       const site = findSiteById(id);
-      if (site && site.paneOnly && webviews[id] && typeof closeTab === 'function') closeTab(site);
+      if (!site || !site.paneOnly) return;
+      if (site.paneHadTab) {
+        delete site.paneOnly;
+        delete site.paneHadTab;
+        if (!tabOrder.includes(id)) tabOrder.push(id);
+        if (typeof renderTabs === 'function') renderTabs();
+        return;
+      }
+      if (webviews[id] && typeof closeTab === 'function') closeTab(site);
     });
     return;
   }
@@ -919,7 +1290,35 @@ function splitHandleSiteClosed(siteId) {
 
 /* 退出分屏,回到单窗并让指定站点铺满 */
 function splitExit(siteId) {
+  const exitRootId = splitRootTabId;
+  const exitingLeafIds = splitTree ? splitLeaves(splitTree).map((leaf) => leaf.siteId).filter(Boolean) : [];
+  const explicitTarget = (typeof siteId === 'string' && siteId) ? siteId : '';
+  const targetId = (explicitTarget && webviews[explicitTarget]) ? explicitTarget : '';
+  // 同步摘树:closeTab 之后可能在同一任务里恢复别的树,收尾不得覆盖新激活的树
   splitTree = null;
+  splitLayout = 'single';
+  splitFocusLeafId = '';
+  splitRootTabId = '';
+  if (exitRootId) splitTrees.delete(exitRootId);
+  // 退出树里各页面归宿:显式目标归还 tab;其余临时页销毁(其它树的页面不动)
+  exitingLeafIds.forEach((id) => {
+    const site = findSiteById(id);
+    if (!site) return;
+    if (id === targetId) {
+      if (!splitLocateSite(id)) { delete site.paneOnly; delete site.paneHadTab; }
+      if (!tabOrder.includes(id)) tabOrder.push(id);
+      return;
+    }
+    if (!site.paneOnly) return;
+    if (splitLocateSite(id)) return;
+    if (site.paneHadTab) {
+      delete site.paneOnly;
+      delete site.paneHadTab;
+      if (!tabOrder.includes(id)) tabOrder.push(id);
+      return;
+    }
+    if (typeof destroyWebview === 'function') destroyWebview(site);
+  });
   if (webviewContainer) webviewContainer.classList.remove('split');
   splitFocusLeafId = '';
   [...webviewContainer.querySelectorAll('.split-empty')].forEach((box) => box.remove());
@@ -933,29 +1332,118 @@ function splitExit(siteId) {
   [...webviewContainer.querySelectorAll('.pane-title, .split-bar, .split-empty')].forEach((el) => { delete el.__rectSig; });
   splitLastSignature = '';
   splitLastLogged = '';
+  // 隐藏视图保留内联几何(避免尺寸突变让 bytebase 崩溃);只有要显示的目标回到整窗布局
   Object.entries(webviews).forEach(([id, wv]) => {
-    if (!wv.style) return;
-    wv.style.position = '';
-    wv.style.left = '';
-    wv.style.top = '';
-    wv.style.width = '';
-    wv.style.height = '';
-    delete wv.__rectSig;
+    if (!wv || !wv.style) return;
     wv.classList.remove('split-focused');
+    if (targetId && id === targetId) {
+      wv.style.position = '';
+      wv.style.left = '';
+      wv.style.top = '';
+      wv.style.width = '';
+      wv.style.height = '';
+      delete wv.__rectSig;
+    }
   });
-  document.querySelectorAll('.site-btn').forEach((btn) => btn.classList.toggle('active', btn.dataset.id === siteId));
-  document.querySelectorAll('.tab').forEach((tab) => tab.classList.toggle('active', tab.dataset.id === siteId));
+  const visibleId = targetId || ((typeof getOpenedSitesInOrder === 'function')
+    ? ((getOpenedSitesInOrder().find((item) => item && !item.paneOnly && webviews[item.id]) || {}).id || '')
+    : '');
+  if (visibleId) {
+    currentSiteId = visibleId;
+    document.querySelectorAll('.site-btn').forEach((btn) => btn.classList.toggle('active', btn.dataset.id === visibleId));
+    document.querySelectorAll('.tab').forEach((tab) => tab.classList.toggle('active', tab.dataset.id === visibleId));
+  } else {
+    currentSiteId = null;
+    if (typeof applyAppBackground === 'function') applyAppBackground(null);
+    if (typeof content !== 'undefined' && content && content.classList) content.classList.remove('loaded');
+  }
+  if (typeof renderTabs === 'function') renderTabs();
   if (window.nativeViewLayout) window.nativeViewLayout.schedule();
   splitPersist(true);
-  log('[split] 回到单窗:', siteId || '(无)');
+  log('[split] 回到单窗:', visibleId || '(无)');
   // bytebase 的 SPA 对“面板尺寸突变为整窗”不健壮,回到单窗后主动重载一次
-  if (siteId) {
-    const site = findSiteById(siteId);
-    const view = webviews[siteId];
+  if (visibleId) {
+    const site = findSiteById(visibleId);
+    const view = webviews[visibleId];
     if (site && site.type === 'bytebase' && view && typeof view.reload === 'function') {
       try { view.reload(); log('[split] bytebase 回到单窗后重新加载:', site.name); } catch (error) {}
     }
   }
+}
+
+/* ===== 布局入口:预设 2 垂直 / 2 水平 / 4 宫格(与 electron 版一致) ===== */
+/* 预设分屏的槽位:第一格固定当前页面(根 tab),其余一律空白 */
+function splitPresetSlots(count) {
+  if (!count || count < 1) return [];
+  const rootId = splitRootTabId || splitRootTabOfSite(currentSiteId) || currentSiteId || '';
+  splitRootTabId = rootId;
+  const picked = [rootId || null];
+  while (picked.length < count) picked.push(null);
+  return picked;
+}
+
+function splitApplyPreset(layout) {
+  splitResumeTreeOfCurrentTab();
+  const slots = splitPresetSlots(layout === 'grid4' ? 4 : 2);
+  splitTakeOverSuspendedOfRoot();
+  // 重建前释放旧树的面板页(原本是 tab 的归还,临时页等新树建好后销毁)
+  const releasedOnPreset = splitReleasePaneSites();
+  if (layout === 'columns2') {
+    splitTree = { type: 'split', direction: 'row', ratio: 0.5, first: splitCreateLeaf(slots[0]), second: splitCreateLeaf(slots[1]) };
+  } else if (layout === 'rows2') {
+    splitTree = { type: 'split', direction: 'column', ratio: 0.5, first: splitCreateLeaf(slots[0]), second: splitCreateLeaf(slots[1]) };
+  } else {
+    splitTree = {
+      type: 'split', direction: 'row', ratio: 0.5,
+      first: { type: 'split', direction: 'column', ratio: 0.5, first: splitCreateLeaf(slots[0]), second: splitCreateLeaf(slots[2]) },
+      second: { type: 'split', direction: 'column', ratio: 0.5, first: splitCreateLeaf(slots[1]), second: splitCreateLeaf(slots[3]) },
+    };
+  }
+  splitLayout = layout;
+  splitFocusLeafId = splitLeaves(splitTree).find((leaf) => leaf.siteId === currentSiteId)?.id
+    || splitLeaves(splitTree)[0].id;
+  splitMarkPaneSites(splitRootTabId, splitTree);
+  webviewContainer.classList.add('split');
+  if (typeof content !== 'undefined' && content && content.classList) content.classList.add('loaded');
+  splitSyncPanes(true);
+  const focusLeaf = splitFindLeaf(splitTree, splitFocusLeafId);
+  if (focusLeaf && focusLeaf.siteId) currentSiteId = focusLeaf.siteId;
+  splitCloseTemporaryPanes(releasedOnPreset.temporaryIds, currentSiteId);
+  log('[split] 预设布局:', layout, slots.map((id) => id || 'blank').join(','));
+  return true;
+}
+
+function splitTogglePreset(layout) {
+  if (splitLayout === layout && splitTree) {
+    // 主动退出布局:原本是 tab 的面板页回到 tab 栏,临时面板页关闭;退出后显示根 tab
+    const rootId = splitRootTabId;
+    const released = splitReleasePaneSites(new Set([rootId]));
+    if (released.returned) log('[split] 退出布局,面板页回到 tab:', released.returned);
+    if (rootId) currentSiteId = rootId;
+    splitExit(rootId || currentSiteId);
+    splitCloseTemporaryPanes(released.temporaryIds, splitRootTabId);
+    return;
+  }
+  splitApplyPreset(layout);
+}
+
+function syncSplitButtons() {
+  if (splitColumnsBtn) splitColumnsBtn.classList.toggle('active', splitLayout === 'columns2');
+  if (splitRowsBtn) splitRowsBtn.classList.toggle('active', splitLayout === 'rows2');
+  if (splitGridBtn) splitGridBtn.classList.toggle('active', splitLayout === 'grid4');
+}
+
+function setSplitHint(text) {
+  if (layoutHint) layoutHint.textContent = text || '';
+}
+
+function bindSplitActions() {
+  if (splitColumnsBtn) splitColumnsBtn.addEventListener('click', () => splitTogglePreset('columns2'));
+  if (splitRowsBtn) splitRowsBtn.addEventListener('click', () => splitTogglePreset('rows2'));
+  if (splitGridBtn) splitGridBtn.addEventListener('click', () => splitTogglePreset('grid4'));
+  splitBindResize();
+  syncSplitButtons();
+  setSplitHint('单窗显示');
 }
 
 /* 容器尺寸变化时重算几何(原生视图跟随) */

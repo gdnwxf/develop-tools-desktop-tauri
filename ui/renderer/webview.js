@@ -75,7 +75,7 @@ function destroyWebview(site) {
     if (i >= 0) clonedSites.splice(i, 1);
   }
   stopProbe(site.id);
-  stopBytebaseProbe(site.id);
+  if (typeof stopBytebaseProbe === 'function') stopBytebaseProbe(site.id);
   stopFill(site.id);
   loginAttempted.delete(site.id);
   loginFailedNotified.delete(site.id);
@@ -93,6 +93,11 @@ function destroyWebview(site) {
   markSiteStatus(site.id, null);
   // 分屏中关闭页面:该格上收,剩余面板自适应
   if (typeof splitHandleSiteClosed === 'function') splitHandleSiteClosed(site.id);
+  // 面板页标记只在“它还在某棵分屏树里”时才有意义:视图销毁且没有树再用它时清掉
+  if (typeof splitLocateSite === 'function' && !splitLocateSite(site.id)) {
+    delete site.paneOnly;
+    delete site.paneHadTab;
+  }
   saveOpenTabs();
 }
 
@@ -206,20 +211,49 @@ function markDevToolsTarget(wv) {
 
 /* ===== 切换站点:只切显示/隐藏,不重新加载 ===== */
 function selectSite(site, persist) {
-  // 分屏中:已在该布局里的站点只切换焦点,不重排;布局外的站点先回单窗
-  if (typeof splitIsActive === 'function' && splitIsActive()) {
-    const leaf = splitLeaves(splitTree).find((item) => item.siteId === site.id);
-    if (leaf) {
-      splitFocusLeafId = leaf.id;
-      splitSyncPanes();
+  // 陈旧的面板页标记(视图重建/树早已丢弃):重新打开时恢复成普通 tab
+  if (site.paneOnly && typeof splitLocateSite === 'function' && !splitLocateSite(site.id)) {
+    delete site.paneOnly;
+    delete site.paneHadTab;
+  }
+  // 站点所在的 tab 有挂起的分屏树(站点是根 tab 或树里的面板页):恢复那棵树并聚焦该格
+  if (typeof splitActivateRoot === 'function' && typeof splitTrees !== 'undefined') {
+    const splitActive = typeof splitIsActive === 'function' && splitIsActive();
+    const suspendedRoot = splitTrees.has(site.id)
+      ? site.id
+      : ((!splitActive && typeof splitRootTabOfSite === 'function') ? splitRootTabOfSite(site.id) : '');
+    if (suspendedRoot && splitActivateRoot(suspendedRoot)) {
+      if (typeof splitFocusSite === 'function') splitFocusSite(site);
       currentSiteId = site.id;
+      const tabId = suspendedRoot;
       document.querySelectorAll('.site-btn').forEach((b) => b.classList.toggle('active', b.dataset.id === site.id));
-      document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.id === site.id));
+      document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.id === tabId));
       if (persist !== false) saveLastTab();
       applyAppBackground(site);
       return;
     }
-    splitExit(site.id);
+  }
+  // 分屏中:当前树的站点只切焦点;属于别的 tab 的树则切到那棵树;其余先挂起当前树
+  if (typeof splitIsActive === 'function' && splitIsActive()) {
+    let inTree = typeof splitFocusSite === 'function' && splitFocusSite(site);
+    if (!inTree && typeof splitRootTabOfSite === 'function') {
+      const rootId = splitRootTabOfSite(site.id);
+      if (rootId && typeof splitActivateRoot === 'function' && splitActivateRoot(rootId)) {
+        inTree = typeof splitFocusSite === 'function' && splitFocusSite(site);
+      }
+    }
+    if (inTree) {
+      const tabId = (typeof splitRootTabOfSite === 'function' && splitRootTabOfSite(site.id)) || site.id;
+      currentSiteId = site.id;
+      document.querySelectorAll('.site-btn').forEach((b) => b.classList.toggle('active', b.dataset.id === site.id));
+      document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.id === tabId));
+      if (persist !== false) saveLastTab();
+      applyAppBackground(site);
+      return;
+    }
+    // 树外站点:当前树挂起保留,回单窗显示它
+    if (typeof splitLeaveToTab === 'function') splitLeaveToTab(site.id);
+    else splitExit(site.id);
   }
   // 确保所在分组已展开(仅侧栏),再创建本站点 webview(不自动打开整组)
   const g = groups.find((grp) => grp.sites.some((s) => s.id === site.id));

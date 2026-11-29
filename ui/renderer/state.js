@@ -29,6 +29,11 @@ const siteList = document.getElementById('siteList');
 const content = document.getElementById('content');
 const webviewContainer = document.getElementById('webviewContainer');
 const tabBar = document.getElementById('tabBar');
+// 分屏布局菜单(当前布局提示 + 2 垂直/2 水平/4 宫格)
+const layoutHint = document.getElementById('layoutHint');
+const splitColumnsBtn = document.getElementById('splitColumnsBtn');
+const splitRowsBtn = document.getElementById('splitRowsBtn');
+const splitGridBtn = document.getElementById('splitGridBtn');
 const reloadBtn = document.getElementById('reloadBtn');
 const sidebar = document.getElementById('sidebar');
 const collapseBtn = document.getElementById('collapseBtn');

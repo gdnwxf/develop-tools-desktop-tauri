@@ -14,11 +14,6 @@ function findGroupOf(site) {
   return groups.find((g) => g.type === site.type) || null;
 }
 
-/* 站点所属分组的名称;找不到返回空串 */
-function getGroupLabel(site) {
-  const g = findGroupOf(site);
-  return g ? g.label : '';
-}
 
 /* 站点所属分组的图标(state.groupColors 分配的色块,与左侧目录树同源);找不到回退类型 emoji 图标 */
 function getGroupIcon(site) {
@@ -91,7 +86,9 @@ function renderTabs() {
   openSites.forEach((site) => {
     const tab = document.createElement('div');
     const profile = getProfile(site.type);
-    tab.className = 'tab' + (site.id === currentSiteId ? ' active' : '');
+    // 当前站点是分屏面板页(不占 tab)时,高亮回落到它所属的根 tab
+    const activeTabId = (typeof splitRootTabOfSite === 'function' && splitRootTabOfSite(currentSiteId)) || currentSiteId;
+    tab.className = 'tab' + (site.id === activeTabId ? ' active' : '');
     tab.dataset.id = site.id;
     const grp = findGroupOf(site);
     // tab 头主题色:统一取分组色(与目录树/分组图标同源,消除同分组内不同 type 的背景色差异);
@@ -179,7 +176,8 @@ function closeTab(site) {
   const wasActive = site.id === currentSiteId;
   destroyWebview(site);
   if (wasActive) {
-    const next = getOpenedSitesInOrder()[0];
+    // 下一个 tab 只从“真正的 tab”里选:分屏面板页不在 tab 栏,不能当单窗内容
+    const next = getOpenedSitesInOrder().find((item) => !item.paneOnly);
     if (next) selectSite(next);
     else { currentSiteId = null; content.classList.remove('loaded'); applyAppBackground(null); saveLastTab(); }
   }

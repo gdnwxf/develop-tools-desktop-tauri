@@ -122,10 +122,11 @@ async function init() {
     if (typeof splitRestore === 'function') {
       try { restored = splitRestore(state.splitLayout); } catch (error) { log('[init] 恢复分屏失败:', error.message); }
     }
+    bindSplitActions();
     if (restored) {
-      const inLayout = restoreSite && splitLeaves(splitTree).some((leaf) => leaf.siteId === restoreSite.id);
+      // 分屏已恢复:不再走 selectSite(否则会把刚恢复的树挂起回单窗),只补 DevTools 目标
+      const inLayout = restoreSite && splitTree && splitLeaves(splitTree).some((leaf) => leaf.siteId === restoreSite.id);
       if (inLayout) markDevToolsTarget(webviews[restoreSite.id]);
-      else if (restoreSite) selectSite(restoreSite);
     } else if (restoreSite) {
       selectSite(restoreSite);
     } else {

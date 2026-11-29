@@ -38,6 +38,32 @@
 
     <!-- 右侧:webview 面板(每个站点独立 webview,切换显示/隐藏) -->
     <main id="content">
+      <!-- 分屏布局菜单(标签栏上方):左侧当前布局,右侧 2 垂直 / 2 水平 / 4 宫格 -->
+      <div id="layoutBar">
+        <span id="layoutHint" class="layout-hint">单窗显示</span>
+        <div class="layout-actions">
+          <button type="button" id="splitColumnsBtn" class="layout-btn" title="2 垂直分屏">
+            <svg viewBox="0 0 20 16" width="20" height="16" aria-hidden="true">
+              <rect x="1" y="1" width="8" height="14" rx="1.5" />
+              <rect x="11" y="1" width="8" height="14" rx="1.5" />
+            </svg>
+          </button>
+          <button type="button" id="splitRowsBtn" class="layout-btn" title="2 水平分屏">
+            <svg viewBox="0 0 20 16" width="20" height="16" aria-hidden="true">
+              <rect x="1" y="1" width="18" height="6" rx="1.5" />
+              <rect x="1" y="9" width="18" height="6" rx="1.5" />
+            </svg>
+          </button>
+          <button type="button" id="splitGridBtn" class="layout-btn" title="4 宫格分屏">
+            <svg viewBox="0 0 20 16" width="20" height="16" aria-hidden="true">
+              <rect x="1" y="1" width="8" height="6" rx="1.5" />
+              <rect x="11" y="1" width="8" height="6" rx="1.5" />
+              <rect x="1" y="9" width="8" height="6" rx="1.5" />
+              <rect x="11" y="9" width="8" height="6" rx="1.5" />
+            </svg>
+          </button>
+        </div>
+      </div>
       <div id="tabBar"><!-- 打开站点的标签页(展开分组自动产生) --></div>
       <div id="toastContainer"></div>
       <div id="webviewContainer"><!-- 各站点 webview 动态注入 --></div>
