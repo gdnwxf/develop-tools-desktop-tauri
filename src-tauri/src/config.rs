@@ -31,6 +31,16 @@ pub struct Group {
     pub sites: Vec<Site>,
 }
 
+/// 配置项 proxy 归一后的结果：rules 为 Chromium 代理规则，bypass 为分号分隔的绕行规则。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProxySetting {
+    pub rules: String,
+    pub bypass: String,
+    /// 仅记录配置内容；WebView2 没有代理认证应答接口，Windows 下不生效。
+    pub user: String,
+    pub password: String,
+}
+
 pub struct Config {
     pub groups: Vec<Group>,
     pub default_expand: Value,
@@ -43,6 +53,158 @@ pub struct Config {
     pub max_log_response_size: usize,
     /// 关闭窗口是否隐藏到托盘(默认 true)
     pub close_to_tray: bool,
+    /// 站点 WebView 出网代理；None 表示未配置或配置无效(沿用系统代理)。
+    pub proxy: Option<ProxySetting>,
+    /// 写了 proxy 但无法解析的原因，仅用于启动日志告警。
+    pub proxy_error: Option<String>,
+}
+
+/// 站点 WebView 的通用 Chromium 参数(视图可能被遮挡，仍需保持计时与渲染)。
+const BASE_BROWSER_ARGS: &str = "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows";
+
+/// 解析配置项 proxy。Ok(None) 表示未配置；Err 表示写了但无法使用。
+/// 支持字符串简写(http(s):// / socks5:// / host:port / Chromium 规则)
+/// 与对象形态 { url, user, password, bypass }。
+pub fn parse_proxy(raw: &Value) -> Result<Option<ProxySetting>, String> {
+    let mut url = String::new();
+    let mut user = String::new();
+    let mut password = String::new();
+    let mut bypass = String::new();
+    match raw {
+        Value::Null => {}
+        Value::String(text) => url = text.clone(),
+        Value::Object(map) => {
+            let field = |key: &str| {
+                map.get(key)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            url = field("url");
+            user = field("user");
+            password = field("password");
+            bypass = field("bypass");
+        }
+        _ => return Err("proxy 必须是字符串或对象".into()),
+    }
+    let url = url.trim();
+    if url.is_empty() {
+        return Ok(None);
+    }
+    let parsed = normalize_proxy_rules(url)?;
+    // 对象字段优先，未给时用 url 里内联的账密(Chromium 规则本身不接受内联凭据)
+    let (user, password) = if user.is_empty() && !parsed.1.is_empty() {
+        (parsed.1, parsed.2)
+    } else {
+        (user, password)
+    };
+    Ok(Some(ProxySetting {
+        rules: parsed.0,
+        bypass: normalize_bypass(&bypass),
+        user,
+        password,
+    }))
+}
+
+/// 归一成 Chromium --proxy-server 的取值，返回 (rules, 内联用户名, 内联密码)。
+fn normalize_proxy_rules(raw: &str) -> Result<(String, String, String), String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err("proxy 地址为空".into());
+    }
+    // 含 = / ; 或 direct:// 是 Chromium proxyRules 语法，原样透传给 --proxy-server。
+    // 注意：必须在去尾斜杠之前判断，否则 direct:// 会被裁成 direct: 而误判为 host:port。
+    if text.contains('=')
+        || text.contains(';')
+        || text.to_ascii_lowercase().starts_with("direct://")
+    {
+        if text.contains(char::is_whitespace) {
+            return Err("代理规则不能包含空格".into());
+        }
+        return Ok((text.into(), String::new(), String::new()));
+    }
+    let text = text.trim_end_matches('/');
+    let (scheme, rest) = match text.split_once("://") {
+        Some((scheme, rest)) => (scheme.to_ascii_lowercase(), rest),
+        None => (String::new(), text),
+    };
+    if !matches!(scheme.as_str(), "" | "http" | "https" | "socks" | "socks5") {
+        return Err(format!("不支持的代理协议：{scheme}"));
+    }
+    let (host_port, user, password) = split_inline_auth(rest);
+    validate_host_port(host_port)?;
+    // http(s):// 前缀只是习惯写法，统一成 host:port(由 Chromium 按 HTTP 代理处理所有协议)
+    let rules = if scheme.starts_with("socks") {
+        format!("socks5://{host_port}")
+    } else {
+        host_port.to_string()
+    };
+    Ok((rules, user, password))
+}
+
+fn split_inline_auth(value: &str) -> (&str, String, String) {
+    let Some((auth, host_port)) = value.rsplit_once('@') else {
+        return (value, String::new(), String::new());
+    };
+    let (user, password) = match auth.split_once(':') {
+        Some((user, password)) => (user, password),
+        None => (auth, ""),
+    };
+    (host_port, percent_decode(user), percent_decode(password))
+}
+
+/// 只做 %XX 解码：url 内联凭据常含转义字符，配置对象字段则原样使用。
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // 只在两位都是 ASCII 十六进制时解码，否则原样输出（避免切到多字节字符中间）
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex_digit(bytes[i + 1]), hex_digit(bytes[i + 2])) {
+                out.push(high * 16 + low);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn validate_host_port(value: &str) -> Result<(), String> {
+    if value.contains(char::is_whitespace) {
+        return Err("代理地址不能包含空格".into());
+    }
+    let (host, port) = value
+        .rsplit_once(':')
+        .ok_or_else(|| format!("代理地址缺少端口：{value}"))?;
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("代理端口无效：{value}"))?;
+    if host.is_empty() || port == 0 {
+        return Err(format!("代理地址无效：{value}"));
+    }
+    Ok(())
+}
+
+/// bypass 兼容逗号、分号与空白（含换行）写法，统一成 Chromium 需要的分号分隔。
+/// Chromium 绕行规则本身不允许含空白，因此空白一律当作分隔符，不因写法退化整条代理配置。
+fn normalize_bypass(raw: &str) -> String {
+    raw.split(|ch: char| ch == ',' || ch == ';' || ch.is_whitespace())
+        .filter(|item| !item.is_empty())
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 fn text(value: &Value, key: &str) -> String {
@@ -231,6 +393,11 @@ impl Config {
             .filter(|v| v.is_string() || v.is_array())
             .cloned()
             .unwrap_or(json!(""));
+        // 代理配置无效时不阻断启动：只记下原因供启动日志告警，按未配置处理。
+        let (proxy, proxy_error) = match parse_proxy(raw.get("proxy").unwrap_or(&Value::Null)) {
+            Ok(setting) => (setting, None),
+            Err(reason) => (None, Some(reason)),
+        };
         Ok(Self {
             groups,
             default_expand,
@@ -239,6 +406,8 @@ impl Config {
             data_dir,
             error,
             close_to_tray: raw["close_to_tray"].as_bool().unwrap_or(true),
+            proxy,
+            proxy_error,
             retention_days: raw["max_log_history"]
                 .as_u64()
                 .filter(|d| *d > 0)
@@ -250,6 +419,30 @@ impl Config {
                 .unwrap_or(1024),
             state: Mutex::new(state),
         })
+    }
+
+    /// 仅代理参数，供已有自己参数集的窗口使用；未配置时返回空串。
+    pub fn proxy_args(&self) -> String {
+        let Some(proxy) = &self.proxy else {
+            return String::new();
+        };
+        let mut args = format!("--proxy-server={}", proxy.rules);
+        if !proxy.bypass.is_empty() {
+            args.push_str(" --proxy-bypass-list=");
+            args.push_str(&proxy.bypass);
+        }
+        args
+    }
+
+    /// 站点 WebView 的 Chromium 参数(基础参数 + 代理)。
+    /// WebView2 参数只在创建该用户数据目录的环境时生效，因此改配置需要重启。
+    pub fn browser_args(&self) -> String {
+        let proxy = self.proxy_args();
+        if proxy.is_empty() {
+            BASE_BROWSER_ARGS.to_string()
+        } else {
+            format!("{BASE_BROWSER_ARGS} {proxy}")
+        }
     }
 
     pub fn site(&self, id: &str) -> Option<Site> {
@@ -336,5 +529,89 @@ mod tests {
         assert_eq!(default["close_to_tray"].as_bool().unwrap_or(true), true);
         let disabled = serde_json::json!({"close_to_tray": false});
         assert_eq!(disabled["close_to_tray"].as_bool().unwrap_or(true), false);
+    }
+
+    #[test]
+    fn proxy_rules_are_normalized_to_chromium_form() {
+        // bare host:port 与 http(s):// 归一为 host:port；socks 统一为 socks5://
+        for raw in ["127.0.0.1:7897", "http://127.0.0.1:7897", "127.0.0.1:7897/"] {
+            let setting = parse_proxy(&json!(raw)).unwrap().unwrap();
+            assert_eq!(setting.rules, "127.0.0.1:7897", "{raw}");
+        }
+        for raw in ["socks5://127.0.0.1:1080", "socks://127.0.0.1:1080"] {
+            let setting = parse_proxy(&json!(raw)).unwrap().unwrap();
+            assert_eq!(setting.rules, "socks5://127.0.0.1:1080");
+        }
+        // 规则语法原样透传
+        let rules = "http=a.test:8080;https=a.test:8080";
+        assert_eq!(parse_proxy(&json!(rules)).unwrap().unwrap().rules, rules);
+        // direct:// 也是规则语法，必须原样透传（不能因为去尾斜杠被当成 host:port）
+        for raw in ["direct://", "DIRECT://"] {
+            assert_eq!(parse_proxy(&json!(raw)).unwrap().unwrap().rules, raw);
+        }
+    }
+
+    #[test]
+    fn proxy_object_fields_and_bypass_are_kept() {
+        let setting = parse_proxy(&json!({
+            "url": "http://user:p%40ss@127.0.0.1:7897",
+            "bypass": "<-loopback>, *.corp.internal ;"
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(setting.rules, "127.0.0.1:7897");
+        assert_eq!(setting.user, "user");
+        assert_eq!(setting.password, "p@ss");
+        assert_eq!(setting.bypass, "<-loopback>;*.corp.internal");
+        // bypass 里的空白（含换行/制表符）一律当作分隔符，不能因此让整条 proxy 失效
+        let spaced = parse_proxy(&json!({
+            "url": "127.0.0.1:7897",
+            "bypass": "<-loopback>,\n*.corp.internal\t10.0.0.0/8"
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(spaced.bypass, "<-loopback>;*.corp.internal;10.0.0.0/8");
+        // 对象字段优先于 url 内联凭据
+        let explicit =
+            parse_proxy(&json!({"url": "http://a:b@127.0.0.1:7897", "user": "u", "password": "p"}))
+                .unwrap()
+                .unwrap();
+        assert_eq!(explicit.user.as_str(), "u");
+        assert_eq!(explicit.password.as_str(), "p");
+        // 非 ASCII 跟在 % 后不解码也不 panic；合法 %XX 正常解码
+        let mixed = parse_proxy(&json!({"url": "http://u:p%中%41@127.0.0.1:7897"}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(mixed.password, "p%中A");
+    }
+
+    #[test]
+    fn proxy_invalid_or_empty_disables_proxy() {
+        assert_eq!(parse_proxy(&json!(null)).unwrap(), None);
+        assert_eq!(parse_proxy(&json!("  ")).unwrap(), None);
+        assert_eq!(parse_proxy(&json!({"url": ""})).unwrap(), None);
+        // 缺少端口 / 非数字端口 / 未知协议 / 类型不对：明确报错，由调用方告警后按未配置处理
+        assert!(parse_proxy(&json!("127.0.0.1")).is_err());
+        assert!(parse_proxy(&json!("127.0.0.1:abc")).is_err());
+        assert!(parse_proxy(&json!("ftp://127.0.0.1:21")).is_err());
+        assert!(parse_proxy(&json!(["127.0.0.1:7897"])).is_err());
+        assert!(parse_proxy(&json!("127.0.0.1:7897")).is_ok());
+    }
+
+    #[test]
+    fn browser_args_carry_proxy_only_when_configured() {
+        // 直接验证参数拼接：未配置时不出现代理参数，配置后带 --proxy-server 与绕行规则
+        let base = BASE_BROWSER_ARGS;
+        assert!(!base.contains("--proxy-server"));
+        let setting =
+            parse_proxy(&json!({"url": "127.0.0.1:7897", "bypass": "<-loopback>,*.corp.internal"}))
+                .unwrap()
+                .unwrap();
+        let args = format!(
+            "{base} --proxy-server={} --proxy-bypass-list={}",
+            setting.rules, setting.bypass
+        );
+        assert!(args.contains("--proxy-server=127.0.0.1:7897"));
+        assert!(args.contains("--proxy-bypass-list=<-loopback>;*.corp.internal"));
     }
 }

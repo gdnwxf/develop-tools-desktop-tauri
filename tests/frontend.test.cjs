@@ -1373,3 +1373,132 @@ test('split: row split subdivides the target pane (nested, not root column)', ()
   assert.equal(c.left, 751, 'C 接在 B 右侧');
   assert.equal(b.top === c.top && b.height === c.height, true, 'B/C 同行同高');
 });
+
+// ===== 导航耗时埋点 [perf]（对齐 electron 0.0.44）：一次打开含多跳，只打一行且取值到最终页 =====
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/* 加载 state.js + webview.js：state.js 需要大量 DOM 引用，统一用惰性空节点兜底 */
+function navContext(logs, perfs) {
+  const nodes = new Map();
+  const makeNode = () => ({
+    value: '', hidden: true, textContent: '', checked: false, style: {}, dataset: {}, children: [], listeners: {},
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    addEventListener(name, fn) { this.listeners[name] = fn; },
+    appendChild(child) { return child; }, append() {}, replaceChildren() {}, remove() {}, focus() {},
+    querySelector: () => null, querySelectorAll: () => [],
+  });
+  const context = {
+    window: {
+      desktopApp: {
+        log: (...args) => logs.push(args.join(' ')),
+        // 导航耗时走 app.log 通道：入口 URL 由 Rust 用请求日志同口径脱敏
+        logPerf: (entry) => { perfs.push(entry); return Promise.resolve(true); },
+      },
+      addEventListener() {},
+    },
+    document: {
+      getElementById: (id) => { if (!nodes.has(id)) nodes.set(id, makeNode()); return nodes.get(id); },
+      createElement: () => makeNode(), querySelector: () => makeNode(), querySelectorAll: () => [],
+    },
+    console, Date, JSON, Math, Object, Array, String, Number, RegExp, Set, Map, Promise, setTimeout, clearTimeout,
+  };
+  vm.runInNewContext(source('state.js'), context);
+  vm.runInNewContext(source('webview.js'), context);
+  return context;
+}
+
+test('nav perf: a redirect chain reports one entry measured to the final page', async () => {
+  const logs = [];
+  const perfs = [];
+  const context = navContext(logs, perfs);
+  const site = { id: 'g-0', name: '跳转站' };
+  const mark = vm.runInNewContext('markNavStart', context);
+  const report = vm.runInNewContext('reportNavPerf', context);
+  // 入口 -> 302 /login(就绪) -> JS 跳 /home(就绪)
+  mark(site, 'https://a.test/');
+  await wait(40);
+  report(site, '首屏加载完成');
+  await wait(40);
+  mark(site, 'https://a.test/');   // 链中继：不重置起点
+  await wait(40);
+  report(site, '首屏加载完成');
+  await wait(600);                 // 超过稳定窗口
+  assert.equal(perfs.length, 1, '整条跳转链只允许上报一行');
+  assert.equal(perfs[0].site, '跳转站');
+  assert.equal(perfs[0].reason, '首屏加载完成');
+  assert.equal(perfs[0].url, 'https://a.test/', '入口取链起点地址');
+  assert.ok(perfs[0].ms >= 100, '耗时必须覆盖到最终页，不能只算第一跳');
+});
+
+test('nav perf: a new navigation after settle reports again; missing start is ignored', async () => {
+  const logs = [];
+  const perfs = [];
+  const context = navContext(logs, perfs);
+  const site = { id: 'g-0', name: '综合站' };
+  const mark = vm.runInNewContext('markNavStart', context);
+  const report = vm.runInNewContext('reportNavPerf', context);
+  mark(site, 'https://a.test/first');
+  await wait(20);
+  report(site, '首屏加载完成');
+  await wait(600);
+  assert.equal(perfs.length, 1);
+  mark(site, 'https://a.test/second');
+  await wait(20);
+  report(site, '登录态确认');
+  await wait(600);
+  assert.equal(perfs.length, 2, '第二次打开应再上报一次');
+  assert.equal(perfs[1].url, 'https://a.test/second');
+  assert.equal(perfs[1].reason, '登录态确认');
+  // 没有起点（链路已结算/起点事件未到）时不补报，避免 0ms 噪声行；也不抛错
+  assert.doesNotThrow(() => report({ id: 'g-1', name: 'SPA' }, '登录态确认'));
+  await wait(600);
+  assert.equal(perfs.length, 2, '无起点不补报');
+  assert.equal(vm.runInNewContext('Object.keys(navPerfStore()).length', context), 0, '无起点也不留空表项');
+});
+
+test('nav perf: closing the tab clears the record and reports nothing', async () => {
+  const logs = [];
+  const perfs = [];
+  const context = navContext(logs, perfs);
+  const site = { id: 'g-0', name: '关掉的站' };
+  vm.runInNewContext('markNavStart', context)(site, 'https://a.test/');
+  await wait(20);
+  vm.runInNewContext('reportNavPerf', context)(site, '首屏加载完成');
+  vm.runInNewContext('clearNavPerf', context)(site.id);
+  await wait(600);
+  assert.equal(perfs.length, 0, 'tab 已关闭，不应再上报');
+  assert.equal(vm.runInNewContext('Object.keys(navPerfStore()).length', context), 0, '记录必须清理干净');
+});
+
+test('nav perf: main-frame start/finish native events drive the probe', async () => {
+  const logs = [];
+  const perfs = [];
+  const env = native(async () => {});
+  const context = navContext(logs, perfs);
+  Object.assign(context, {
+    currentSiteId: 'site', getStrategy: () => 'web',
+    saveCurrentUrl() {}, handleNavigation() {}, stopProbe() {}, stopFill() {},
+    notifyLoginFailed() {}, showSiteToast() {}, markDevToolsTarget() {},
+    splitFocusSite() {}, splitIsActive: () => false,
+  });
+  const view = new env.View();
+  let started;
+  view.addEventListener('did-start-navigation', (event) => { started = event; });
+  context.bindWebviewEvents(view, { id: 'site', name: '事件站', type: 'web' });
+  // 原生视角：Rust 只在主框架 NavigationStarting / NavigationCompleted 下发这两个事件
+  view.receiveNativeEvent({ event: 'did-start-navigation', url: 'https://a.test/', isMainFrame: true, isInPlace: false });
+  assert.equal(started.isMainFrame, true, '原生事件要带上主框架标记');
+  assert.equal(started.isInPlace, false);
+  assert.equal(started.url, 'https://a.test/');
+  assert.equal(started.errorDescription, undefined, '导航事件不应带错误文案');
+  await wait(30);
+  view.receiveNativeEvent({ event: 'did-finish-load', url: 'https://a.test/' });
+  await wait(600);
+  assert.equal(perfs.length, 1, '事件驱动的导航也只在稳定后上报一次');
+  assert.equal(perfs[0].site, '事件站');
+  assert.equal(perfs[0].reason, '首屏加载完成');
+  // 非主框架起点不参与计时（当前 Rust 侧不会下发，前端仍做兜底）
+  view.receiveNativeEvent({ event: 'did-start-navigation', url: 'https://a.test/frame', isMainFrame: false });
+  view.receiveNativeEvent({ event: 'did-start-navigation', url: 'https://a.test/inplace', isInPlace: true });
+  assert.equal(vm.runInNewContext('Object.keys(navPerfStore()).length', context), 0, '非主框架/原地导航不开表');
+});

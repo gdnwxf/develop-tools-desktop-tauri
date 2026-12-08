@@ -18,6 +18,9 @@ const lastProbeState = {};        // { [siteId]: state } 上次探测态(仅状�
 const bytebaseTimers = {};        // { [siteId]: timerHandle } bytebase 一次性探测
 const fillTimers = {};            // { [siteId]: timerHandle } startAutoFill 重试循环
 const saveUrlTimers = {};         // { [siteId]: timerHandle } 每站点独立防抖
+// { [siteId]: { startedAt, url, readyAt, reason, timer } } 导航耗时打点：一次“打开”含 302/JS 跳转链，
+// 链内只保留最早起点并持续更新就绪时间，链路稳定后由 webview.js 统一打一行 [perf]
+const navPerf = {};
 const siteStatus = {};            // { [siteId]: 'ok'|'skip'|'current'|null } 站点登录状态(供 tab 重建时恢复)
 const dynamicPages = [];           // 打开新页面产生的动态站点(仅当前会话,不随 openTabs 持久化)
 const clonedSites = [];           // 右键"复制"产生的克隆站点(定义随 openTabs 持久化,账密/optsecret 仅内存继承;关闭即销毁 webview 并移除)

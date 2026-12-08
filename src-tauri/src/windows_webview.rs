@@ -476,6 +476,13 @@ impl Drop for NetworkLog {
     }
 }
 
+/// 只把 http/https 当一次页面打开：与 views.rs 的 on_page_load 过滤保持同一口径。
+fn is_web_url(value: &str) -> bool {
+    tauri::Url::parse(value)
+        .map(|url| matches!(url.scheme(), "http" | "https"))
+        .unwrap_or(false)
+}
+
 fn emit(app: &tauri::AppHandle, label: &str, event: &str, error: &str) {
     if app
         .emit_to(
@@ -599,6 +606,8 @@ unsafe fn install(
 
     let navigations = Rc::new(RefCell::new(HashMap::<u64, String>::new()));
     let starts = navigations.clone();
+    let nav_app = app.clone();
+    let nav_label = label.to_string();
     let starting = NavigationStartingEventHandler::create(Box::new(move |_, args| {
         let Some(args) = args else { return Ok(()) };
         let mut id = 0;
@@ -607,8 +616,22 @@ unsafe fn install(
             args.NavigationId(&mut id)?;
             args.Uri(&mut uri)?;
         }
-        let url = request_log::sanitized_url(&take_pwstr(uri));
+        let raw_url = take_pwstr(uri);
+        let url = request_log::sanitized_url(&raw_url);
         auth_attempted.set(false);
+        // 主框架导航起点：宿主据此给导航耗时埋点开表（重定向/JS 跳转链内不重置）。
+        // 与主持的 on_page_load 一致只算 http/https：about:blank、file:// 等不算一次页面打开。
+        // 事件里用原始 URL（宿主已通过 did-navigate 收到同一地址），日志侧仍只用脱敏值。
+        if is_web_url(&raw_url) {
+            let _ = nav_app.emit_to(
+                "shell",
+                "native-view",
+                json!({
+                    "label":nav_label, "event":"did-start-navigation", "url":raw_url,
+                    "isMainFrame":true, "isInPlace":false,
+                }),
+            );
+        }
         let mut starts = starts.borrow_mut();
         if starts.len() >= 64 {
             starts.clear();
@@ -685,6 +708,21 @@ unsafe fn install(
         }
         let saved = navigations.borrow_mut().remove(&id);
         if success.as_bool() {
+            // 主框架导航就绪终点：只作为导航耗时埋点的打印触发，不带 URL
+            // （此处的地址已脱敏，不能回写渲染层的当前地址）；失败路径仍用 saved 输出脱敏地址。
+            // 与起点同口径：仅 http/https 才算一次页面打开。
+            let is_web = saved.as_deref().is_some_and(is_web_url);
+            if is_web
+                && fail_app
+                    .emit_to(
+                        "shell",
+                        "native-view",
+                        json!({"label":fail_label, "event":"did-finish-load"}),
+                    )
+                    .is_err()
+            {
+                eprintln!("[native-view] load finished delivery failed: label={fail_label}");
+            }
             return Ok(());
         }
         let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
@@ -760,6 +798,14 @@ unsafe fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_http_and_https_count_as_page_open() {
+        assert!(is_web_url("http://a.test/"));
+        assert!(is_web_url("https://a.test/x?y=1"));
+        assert!(!is_web_url("about:blank"));
+        assert!(!is_web_url("file:///C:/a"));
+        assert!(!is_web_url(""));
+    }
     #[test]
     fn network_metadata_excludes_payload_and_preserves_terminal_events() {
         let stamp = std::time::SystemTime::now()

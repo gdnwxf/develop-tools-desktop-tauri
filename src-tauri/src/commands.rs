@@ -180,6 +180,15 @@ async fn dispatch(app: &tauri::AppHandle, op: &str, args: Value) -> Result<Value
             }
             Ok(json!(true))
         }
+        "perf_log" => {
+            // 导航耗时落 app.log：渲染进程日志只到 stderr，发布版看不到；入口 URL 按请求日志同口径脱敏
+            let site = args["site"].as_str().unwrap_or_default();
+            let reason = args["reason"].as_str().unwrap_or_default();
+            let ms = args["ms"].as_u64().unwrap_or_default();
+            let url = args["url"].as_str().unwrap_or_default();
+            crate::app_log!("info", "{}", perf_line(site, reason, ms, url));
+            Ok(json!(true))
+        }
         _ => Err(format!("不支持的宿主操作：{op}")),
     }
 }
@@ -246,4 +255,62 @@ fn log_action(app: &tauri::AppHandle, args: &Value) -> Result<Value, String> {
         _ => return Err("不支持的日志动作".into()),
     }
     Ok(json!({"ok":true,"path":info.log_path.to_string_lossy()}))
+}
+
+/// 导航耗时日志行：空入口地址不输出“入口”段，非空时按请求日志同口径脱敏(去凭据/查询/fragment)。
+/// 站点名来自配置文件、原因来自渲染层，统一去掉控制字符并限长，避免一条日志被拆成多行。
+fn perf_line(site: &str, reason: &str, ms: u64, url: &str) -> String {
+    let site = log_text(site, 80);
+    let reason = log_text(reason, 40);
+    if url.is_empty() {
+        format!("[perf] {site} {reason} {ms}ms")
+    } else {
+        format!(
+            "[perf] {site} {reason} {ms}ms (入口 {})",
+            log_text(&request_log::sanitized_url(url), 240)
+        )
+    }
+}
+
+/// 日志单值安全化：控制字符转空格，超长截断（与 renderer_log 的 240 字符同口径）。
+fn log_text(value: &str, limit: usize) -> String {
+    value
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(limit)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn perf_line_redacts_entry_url_and_skips_empty_entry() {
+        assert_eq!(
+            perf_line("站点", "首屏加载完成", 123, ""),
+            "[perf] 站点 首屏加载完成 123ms"
+        );
+        assert_eq!(
+            perf_line(
+                "站点",
+                "登录态确认",
+                5,
+                "https://user:pass@a.test/login?token=x#f"
+            ),
+            "[perf] 站点 登录态确认 5ms (入口 https://a.test/login)"
+        );
+    }
+
+    #[test]
+    fn perf_line_flattens_control_chars_and_truncates() {
+        // 站点名/原因含换行或制表符时不能把一行日志拆成多行
+        let line = perf_line("换行\n站点", "首屏\t加载", 7, "");
+        assert_eq!(line, "[perf] 换行 站点 首屏 加载 7ms");
+        assert!(!line.contains('\n') && !line.contains('\t'));
+        // 超长站点名按 80 字符截断，整体仍是一行
+        let long = "站点".repeat(200);
+        let line = perf_line(&long, "就绪", 1, &format!("https://a.test/{}", "p".repeat(400)));
+        assert_eq!(line.lines().count(), 1);
+        assert!(line.len() < 80 * 4 + 240 + 40);
+    }
 }

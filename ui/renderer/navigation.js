@@ -22,6 +22,8 @@ function handleNavigationSuperset(wv, site, url) {
     // 非登录页 -> 已登录(cookie 持久化生效)
     loginAttempted.delete(site.id);
     markSiteStatus(site.id, 'ok');
+    // URL 判定已登录时页面可能仍在渲染，并兼作 SPA 的导航耗时终点
+    reportNavPerf(site, '已登录(URL 判定)');
     return;
   }
   // 登录页
@@ -165,6 +167,8 @@ function handleQuanyouProbeResult(wv, site, res, count) {
     stopProbe(site.id);
     loginAttempted.delete(site.id);
     markSiteStatus(site.id, 'ok');
+    // SPA 登录态确认即视作本次导航完成(这类页面往往不会再有完整 load 结束事件)
+    reportNavPerf(site, '登录态确认');
     return;
   }
 
@@ -331,6 +335,8 @@ function handleProbeResult(wv, site, res, count) {
     stopProbe(site.id);
     loginAttempted.delete(site.id);
     markSiteStatus(site.id, 'ok');
+    // 探测判定已登录即导航结束(did-finish-load 先到则已打印过，reportNavPerf 内部去重)
+    reportNavPerf(site, '登录态确认');
     // 登录成功且配置了 first_open_url:跳转到对应页面(仅 grafana 站点会配置)
     if (firstOpenPending.has(site.id)) {
       firstOpenPending.delete(site.id);
@@ -381,8 +387,11 @@ function logProbe(site, res, count) {
   if (changed) {
     lastProbeState[site.id] = res.state;
     log('[probe]', site.name, '->', res.state, res.title ? '(' + res.title + ')' : '');
+    return;
   }
-  if (site.id === currentSiteId) {
+  // 当前站点仍在慢加载时需要可见的进度，但不必每 500ms 一条：每 10 次(约 5s)一次心跳，
+  // 既能看“卡在 loading”，又能把 app.log 的轮询噪声压到原来的 1/10。
+  if (site.id === currentSiteId && count % 10 === 0) {
     log('[probe]', site.name, '#' + count, res);
   }
 }

@@ -50,6 +50,8 @@ function createWebview(site, persist) {
   const saved = state.lastUrls[site.id];
   const targetUrl = (saved && saved.url && saved.url.startsWith(site.url)) ? saved.url : site.url;
   log('[load]', site.name, '->', targetUrl);
+  // 首次加载也计入耗时：这里直接开表；后续主框架 did-start-navigation 在链内不重置起点
+  markNavStart(site, targetUrl);
 
   webviewContainer.appendChild(wv);
   webviews[site.id] = wv;
@@ -82,6 +84,8 @@ function destroyWebview(site) {
   firstOpenPending.delete(site.id);
   delete probeState[site.id];
   delete lastProbeState[site.id];
+  // 关闭 tab 时清掉耗时记录与待打印定时器，避免残留及关掉后还打日志
+  clearNavPerf(site.id);
   if (saveUrlTimers[site.id]) { clearTimeout(saveUrlTimers[site.id]); delete saveUrlTimers[site.id]; }
   const wv = webviews[site.id];
   if (wv) {
@@ -297,6 +301,75 @@ function applyAppBackground(site) {
   log('[theme]', 'tab 栏背景 -> 白色', site ? '| 当前站点 ' + site.name : '');
 }
 
+/* ===== 导航耗时打点 =====
+ * 目的：定位“哪些网页打开很慢、慢在加载还是慢在首屏渲染/登录跳转”。
+ * 难点：一次“打开”往往包含多跳(302 -> 登录页 -> JS 跳首页 -> pushState)，每跳都会触发
+ *   did-start-navigation / did-finish-load；若逐跳打点，既会刷出多行，又会把中间页的耗时当成结果。
+ * 做法：以“导航链”为单位——链内持续更新“就绪时间”，链路静默 NAV_PERF_SETTLE_MS 后
+ *   统一打一行 [perf]，数值 = 链起点 -> 最后一次就绪(最终页首屏)，既只有一行又不会低估。
+ * 起点：markNavStart(创建 webview 或主框架 did-start-navigation；链内不重置)；
+ * 就绪：did-finish-load 或探测判定登录态(reportNavPerf)；没有起点说明该链路已结束，不补报。
+ * 状态存于全局 navPerf(renderer/state.js)，单文件加载/测试环境下惰性建表避开 ReferenceError。
+ */
+const navPerfFallback = {};
+// 链路静默多久算“稳定”：要大于常见 JS 跳转间隔，又不拖慢日志可读性
+const NAV_PERF_SETTLE_MS = 500;
+
+function navPerfStore() {
+  return typeof navPerf === 'undefined' ? navPerfFallback : navPerf;
+}
+
+function markNavStart(site, url) {
+  const store = navPerfStore();
+  const entry = store[site.id];
+  // 链中继(302/JS 跳转/刷新)：保留原始起点与入口地址，不重置计时，避免把中间跳当成新一次打开
+  if (entry) {
+    if (!entry.url && url) entry.url = url;
+    return;
+  }
+  store[site.id] = { startedAt: Date.now(), url: url || '', readyAt: 0, reason: '', timer: null };
+}
+
+/* 标记“本次导航已就绪”，并在链路稳定后打印一行耗时
+ * reason 用于区分首屏加载完成与登录态确认；多次就绪取最后一次(即最终页)，原因同步更新。
+ * 没有起点（链路已经结算过，或起点事件未到）时直接忽略：补起点会产出 0ms 噪声行。
+ */
+function reportNavPerf(site, reason) {
+  const store = navPerfStore();
+  const entry = store[site.id];
+  if (!entry) return;
+  const now = Date.now();
+  if (now >= entry.readyAt) {
+    entry.readyAt = now;
+    if (reason) entry.reason = reason;
+  }
+  if (entry.timer) clearTimeout(entry.timer);
+  entry.timer = setTimeout(() => {
+    const current = navPerfStore()[site.id];
+    if (current !== entry) return;   // 已被新的导航链接管
+    delete navPerfStore()[site.id];
+    if (!entry.readyAt) return;
+    const ms = entry.readyAt - entry.startedAt;
+    if (ms < 0) return;
+    // 宿主渲染日志只输出 stderr，发布版看不到；导航耗时走 app.log 通道（入口 URL 由 Rust 脱敏）
+    const line = { site: site.name, reason: entry.reason || '就绪', ms, url: entry.url || '' };
+    const api = window.desktopApp || {};
+    if (typeof api.logPerf === 'function') {
+      api.logPerf(line).catch(() => log('[perf]', site.name, line.reason, ms + 'ms'));
+    } else {
+      log('[perf]', site.name, line.reason, ms + 'ms', entry.url ? '(入口 ' + entry.url + ')' : '');
+    }
+  }, NAV_PERF_SETTLE_MS);
+}
+
+/* 清掉某站点的耗时记录与待打印定时器(destroyWebview 调用，避免关掉 tab 后残留) */
+function clearNavPerf(siteId) {
+  const store = navPerfStore();
+  const entry = store[siteId];
+  if (entry && entry.timer) clearTimeout(entry.timer);
+  delete store[siteId];
+}
+
 /* ===== webview 事件 ===== */
 function bindWebviewEvents(wv, site) {
   // 原生菜单由系统管理；站点获得焦点只更新 DevTools 目标。
@@ -323,6 +396,15 @@ function bindWebviewEvents(wv, site) {
     if (!site.isClone) saveCurrentUrl(site, e.url);
     handleNavigation(wv, site, e.url);
   });
+
+  // 主框架开始新导航(含 reload、站内点击、重定向)：链内保留原起点，链路结束后的新导航才重新计时
+  wv.addEventListener('did-start-navigation', (e) => {
+    if (e.isMainFrame === false || e.isInPlace) return;
+    markNavStart(site, e.url);
+  });
+
+  // 主框架首屏加载完成：作为常规终点(did-stop-loading 类事件在多帧页面会多次触发，不用)
+  wv.addEventListener('did-finish-load', () => reportNavPerf(site, '首屏加载完成'));
 
   wv.addEventListener('did-navigate-in-page', (e) => {
     if (site.id === currentSiteId) {

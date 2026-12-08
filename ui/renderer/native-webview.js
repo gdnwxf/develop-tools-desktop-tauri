@@ -113,11 +113,20 @@
     receiveNativeEvent(payload) {
       if (this._closed) return;
       if (payload.url) this._url = payload.url;
-      const allowed = ['did-navigate', 'did-navigate-in-page', 'dom-ready', 'focus', 'did-fail-load', 'hook-error', 'auth-error', 'auth-fallback'];
+      const allowed = ['did-navigate', 'did-navigate-in-page', 'did-start-navigation', 'did-finish-load', 'dom-ready', 'focus', 'did-fail-load', 'hook-error', 'auth-error', 'auth-fallback'];
       if (!allowed.includes(payload.event)) return;
       const event = new Event(payload.event);
       if (payload.url) event.url = payload.url;
-      event.errorDescription = payload.errorDescription || payload.error || '原生浏览器操作失败';
+      // 只有携带错误语义的事件才给 errorDescription 默认值；导航类事件不会被界面当错误展示
+      const errorEvents = ['did-fail-load', 'hook-error', 'auth-error', 'auth-fallback'];
+      if (errorEvents.includes(payload.event)) {
+        event.errorDescription = payload.errorDescription || payload.error || '原生浏览器操作失败';
+      }
+      if (payload.event === 'did-start-navigation') {
+        // 主框架导航起点：Rust 只在主框架 NavigationStarting 时下发，in-page(pushState) 不触发
+        event.isMainFrame = payload.isMainFrame !== false;
+        event.isInPlace = payload.isInPlace === true;
+      }
       if (payload.event === 'did-fail-load') {
         event.isMainFrame = payload.isMainFrame !== false;
         event.errorCode = typeof payload.errorCode === 'number' ? payload.errorCode : -1;

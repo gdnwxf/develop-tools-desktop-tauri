@@ -174,9 +174,12 @@ pub async fn create(app: tauri::AppHandle, args: Value) -> Result<Value, String>
     let app_popup = app.clone();
     let popup_label = label.clone();
     let popup_site = site.clone();
+    // 弹窗是自己的 WebView2 环境（无 data_directory），只有配置了代理时才传代理参数，保持默认参数不变
+    let popup_args = cfg.proxy_args();
+    let view_args = cfg.browser_args();
     let builder = tauri::webview::WebviewBuilder::new(&label, WebviewUrl::External(tauri::Url::parse("about:blank").map_err(|e| e.to_string())?))
         .data_directory(profile)
-        .additional_browser_args("--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows")
+        .additional_browser_args(&view_args)
         .on_navigation(move |url| {
             let allowed = matches!(url.scheme(), "http" | "https" | "about");
             if !allowed { eprintln!("[webview] blocked navigation scheme={}", url.scheme()); }
@@ -202,6 +205,7 @@ pub async fn create(app: tauri::AppHandle, args: Value) -> Result<Value, String>
             let popup = tauri::WebviewWindowBuilder::new(&app_popup, format!("popup-{number}"), WebviewUrl::External(url))
                 .window_features(features).title("DevOps 工具集 Tauri").inner_size(1200.,800.)
                 .on_navigation(|url| matches!(url.scheme(), "http" | "https" | "about"));
+            let popup = if popup_args.is_empty() { popup } else { popup.additional_browser_args(&popup_args) };
             match popup.build() {
                 Ok(window) => tauri::webview::NewWindowResponse::Create { window },
                 Err(error) => { eprintln!("[popup] create failed={error}"); tauri::webview::NewWindowResponse::Deny }

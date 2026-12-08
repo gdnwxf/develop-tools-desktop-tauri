@@ -76,6 +76,8 @@
     openContextMenu: () => Promise.reject(new Error('unsupported: 请使用原生 Webview 默认右键菜单')),
     log: (...args) => invoke('renderer_log', { args: args.map((arg) => typeof arg === 'object' ? JSON.stringify(arg) : String(arg)) })
       .catch((error) => console.error('renderer_log:', error.message)),
+    // 导航耗时落 app.log（入口 URL 由 Rust 按请求日志同口径脱敏）
+    logPerf: (entry) => invoke('perf_log', entry),
   };
   document.addEventListener('keydown', (event) => {
     if (event.key === 'F12' || (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'i')) {

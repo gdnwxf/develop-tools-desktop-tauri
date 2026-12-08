@@ -325,12 +325,15 @@ async fn fetch_in_webview(app: &AppHandle, task: &Value) -> Result<Value, String
     let cfg = app.state::<Config>();
     // 与站点视图共用同一 WebView2 用户数据目录:同源 cookie / localStorage 都能复用
     let profile = cfg.data_dir.join("webview-profile");
+    // 该环境可能由定时任务先创建,代理参数需与站点视图一致,否则先到者决定整个目录的出网方式
+    let view_args = cfg.browser_args();
     let window = app.get_window("shell").ok_or("宿主窗口不存在")?;
     let builder = tauri::webview::WebviewBuilder::new(
         &label,
         tauri::WebviewUrl::External(tauri::Url::parse(url).map_err(|e| e.to_string())?),
     )
-    .data_directory(profile);
+    .data_directory(profile)
+    .additional_browser_args(&view_args);
     let view = window
         .add_child(builder, tauri::LogicalPosition::new(0, 0), tauri::LogicalSize::new(16, 16))
         .map_err(|e| e.to_string())?;

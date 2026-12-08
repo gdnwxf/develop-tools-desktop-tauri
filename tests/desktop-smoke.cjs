@@ -132,6 +132,12 @@ async function stopApp() {
   await until(() => shell.evaluate('clonedSites.length===1 && webviews[clonedSites[0].id]._created'),'clone native view');
   assert.equal(postCounts.sprt,count);
   console.log('PASS switching, same profile, SPA URL, clone creation');
+  // 导航耗时埋点与代理启动日志：都落在本测试独立数据目录的 app.log 里
+  const appLog = () => { const file = path.join(dataDir,'app.log'); return fs.existsSync(file) ? fs.readFileSync(file,'utf8') : ''; };
+  assert.match(appLog(), /\[proxy\] 未配置/, '未配置代理时启动日志要能说明沿用系统代理');
+  const perfLine = await until(() => appLog().split('\n').find((line) => line.includes('[perf]')), 'navigation perf log');
+  assert.match(perfLine, /\[perf\] .+ (首屏加载完成|登录态确认|已登录\(URL 判定\)) \d+ms/, '导航耗时行需含站点、原因与耗时');
+  console.log('PASS navigation perf logging, proxy startup log');
   const originalBounds = await shell.evaluate('webviews[currentSiteId].getBounds()');
   await shell.evaluate('sidebar.classList.add("collapsed"); true');
   await until(() => shell.evaluate('webviews[currentSiteId].getBounds().x < ' + originalBounds.x),'sidebar layout');

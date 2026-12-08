@@ -2,6 +2,7 @@
   "default_expand": "all",
   "max_log_history": 7,
   "max_log_response_size": 1024,
+  "proxy": "",
   "devops_config": [
     {
       "group": "db",

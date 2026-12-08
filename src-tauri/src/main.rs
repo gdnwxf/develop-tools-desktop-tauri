@@ -24,6 +24,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Ok(path) => eprintln!("[startup] log file={}", path.display()),
         Err(error) => eprintln!("[startup] log file init failed={error}"),
     }
+    // 代理只在创建 WebView2 环境时生效：启动即把实际生效的规则落盘，避免“配了但没生效”无从排查
+    match (&config.proxy, &config.proxy_error) {
+        (Some(proxy), _) => app_log!(
+            "info",
+            "[proxy] 已启用: rules={} bypass={} auth={}",
+            proxy.rules,
+            if proxy.bypass.is_empty() { "默认" } else { proxy.bypass.as_str() },
+            if proxy.user.is_empty() { "无" } else { "已配置(WebView2 无代理认证接口，不生效)" }
+        ),
+        (None, Some(error)) => app_log!("warn", "[proxy] 配置无效，沿用系统代理: {error}"),
+        (None, None) => app_log!("info", "[proxy] 未配置，沿用系统代理设置"),
+    }
     if let Err(e) = request_log::cleanup(&config.data_dir, config.retention_days) {
         app_log!("warn", "[request-log] cleanup failed={e}");
     }
